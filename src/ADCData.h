@@ -3,13 +3,16 @@
 
 // Definición del tipo de datos ADCData
 struct ADCData {
-    int pin;          // El pin del ADC
-    float busVoltage_V;      // El valor medido por el ADC
-    float shuntVoltage_mV;
+    int pin;
+    float busVoltage_V;
+    union {
+        float shuntVoltage_mV;   // solo válido durante la lectura del sensor
+        float actuatorDuty_pct;  // duty aplicado [%] al enviar; -1 = sin actuador
+    };
     float current_mA;
     float power_mW;
-    unsigned long timestampMillis; // Marca de tiempo en milisegundos
-    unsigned long timestampDate; // Marca de tiempo en milisegundos
+    unsigned long timestampMillis;
+    unsigned long timestampDate;
 };
 
 #endif // ADCDATA_H

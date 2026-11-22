@@ -63,4 +63,5 @@ PuntoIdentificado_t* getIdentificacionNVS(int pin, int* numPuntos);
 bool borrarIdentificacionNVS(int pin);
 bool isIdentificacionStoredNVS(int pin);
 int getDutyCycle(int index);
+float getDutyAplicadoPct(int index);
 #endif

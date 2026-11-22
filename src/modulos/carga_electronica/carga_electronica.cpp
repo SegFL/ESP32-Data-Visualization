@@ -53,7 +53,7 @@ typedef struct {
 static Identificacion_t* identificaciones[NUMBER_OF_SENSORS] = {nullptr};
 bool identificacionEnCurso[NUMBER_OF_SENSORS] = {false};
 //Arreglo de corrientes maximas permitidas por carga. Solo se usa para mostrar el esto en los leds
-float maxCurrent_mA[NUMBER_OF_ELECTRONIC_LOADS] = {2000.0f, 2000.0f, 5000.0f, 5000.0f, 6000.0f}; // AJUSTAR por canal
+float maxCurrent_mA[NUMBER_OF_ELECTRONIC_LOADS] = {2000.0f, 2000.0f, 6000.0f, 6000.0f, 6000.0f}; // AJUSTAR por canal
 
 
 typedef struct {
@@ -69,8 +69,8 @@ typedef struct {
 PWM_Config_t pwmConfig[NUMBER_OF_ELECTRONIC_LOADS] = {
     { .channel=0, .timer=0, .freq=78125, .resolution=10, .pin=PWM_0_PIN, .max_duty=0, .max_duty_hw_pct=60.0f },
     { .channel=1, .timer=1, .freq=78125, .resolution=10, .pin=PWM_1_PIN, .max_duty=0, .max_duty_hw_pct=60.0f },
-    { .channel=2, .timer=2, .freq=78125, .resolution=10, .pin=PWM_2_PIN, .max_duty=0, .max_duty_hw_pct=8.0f },
-    { .channel=3, .timer=2, .freq=78125, .resolution=10, .pin=PWM_3_PIN, .max_duty=0, .max_duty_hw_pct=8.0f },
+    { .channel=2, .timer=2, .freq=78125, .resolution=10, .pin=PWM_2_PIN, .max_duty=0, .max_duty_hw_pct=9.0f },
+    { .channel=3, .timer=2, .freq=78125, .resolution=10, .pin=PWM_3_PIN, .max_duty=0, .max_duty_hw_pct=9.0f },
     { .channel=4, .timer=3, .freq=78125, .resolution=10, .pin=PWM_4_PIN, .max_duty=0, .max_duty_hw_pct=100.0f }
 };
 static int pwmValue[NUMBER_OF_ELECTRONIC_LOADS] = {0};
@@ -78,7 +78,7 @@ static int pwmValue[NUMBER_OF_ELECTRONIC_LOADS] = {0};
 //La resolucion maxima depende de la frecuecnia utilizada, si se quiere mas frecuencia se tiene que
 //sacrificar resolucion
 
-
+static volatile float dutyAplicadoPct[NUMBER_OF_ELECTRONIC_LOADS] = {0};
 
 
 // Variables globales
@@ -158,7 +158,9 @@ void CargaElectronicaInit(){
   for(int i=0;i<NUMBER_OF_ELECTRONIC_LOADS;i++){
     max_dc_value[i] = 100.0f; // Inicializar el valor máximo del duty cycle a 100% (sin recorte)
     ledcWrite(pwmConfig[i].channel,0); // Inicializar el PWM a 0 (apagado)
-    
+    dutyAplicadoPct[i] = (pwmConfig[i].max_duty > 0)
+                       ? (pwmValue[i] * 100.0f / (float)pwmConfig[i].max_duty)
+                       : 0.0f; 
     setCurrentReference_mA(-1.0f,i); // referencia manual en mA
     writeSerialComln(String("Reference set to : ") + String(getCurrentReference_mA(i)) + String(" mA for channel ") + String(i));
 
@@ -349,11 +351,12 @@ void CargaElectronicaUpdate(){
 
 
     // Aplicar el duty cycle actual (invertido)
+    // Aplicar el duty cycle actual
     pwmValue[i] = (int)(dutyCycleAux * pwmConfig[i].max_duty / 100.0f);
-
     ledcWrite(pwmConfig[i].channel, pwmValue[i]);
+    dutyAplicadoPct[i] = (float)pwmValue[i] * 100.0f / (float)pwmConfig[i].max_duty;
 
-
+    
 }
 
 
@@ -516,6 +519,8 @@ bool setControlMode(modoFuncionamiento_t mode, int index){
         setCurrentReference_mA(0.0f,index);
         // Establecer duty cycle a 0 para evitar picos de corriente al cambiar de modo
         ledcWrite(pwmConfig[index].channel, 0);
+        pwmValue[index] = 0;
+        dutyAplicadoPct[index] = 0.0f;
       return true;
   }
   return false;  // Error al guardar
@@ -1123,4 +1128,10 @@ int getDutyCycle(int index) {
     if (index < 0 || index >= NUMBER_OF_ELECTRONIC_LOADS) return -1;
 
     return pwmValue[index];
+}
+
+
+float getDutyAplicadoPct(int index) {
+    if (index < 0 || index >= NUMBER_OF_ELECTRONIC_LOADS) return -1.0f;
+    return dutyAplicadoPct[index];
 }

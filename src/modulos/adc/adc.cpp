@@ -23,6 +23,11 @@ static esp_timer_handle_t adsTimerHandle;
 static SemaphoreHandle_t  adsReadySem;
 static volatile uint32_t  adsConversionDoneTimestamp = 0;
 
+
+
+static const int8_t sensorACarga[NUMBER_OF_SENSORS] = { 0, 1, 2, 3, -1 };
+
+
 static void adsConversionDoneCallback(void* arg) {
     adsConversionDoneTimestamp = customMillis();
     xSemaphoreGive(adsReadySem);
@@ -98,10 +103,14 @@ void leerADC() {
     ADCData dataArr[NUMBER_OF_SENSORS];
     memset(dataArr, 0, sizeof(dataArr));
 
+
     // 1) VCC (A1 vs GND) mientras se leen los 4 INA219
     ads_prepareVcc(dataArr);
     esp_timer_start_once(adsTimerHandle, ADS_CONVERSION_TIME_US);
     leerINA219(dataArr);
+    for (int i = 0; i < NUMBER_OF_SENSORS; i++) {
+        dataArr[i].actuatorDuty_pct = (i == 4) ? -1.0f : getDutyAplicadoPct(i);
+    }
     xSemaphoreTake(adsReadySem, pdMS_TO_TICKS(5));
     ads_readVcc(dataArr);
 
@@ -114,13 +123,16 @@ void leerADC() {
     ads_readVoltage(dataArr, adsConversionDoneTimestamp);
 
     // 3) Corriente (A0-A1) mientras se envían INA219 2 y 3
+
     ads_prepareCurrent(dataArr);
     esp_timer_start_once(adsTimerHandle, ADS_CONVERSION_TIME_US);
     enviarSensor(dataArr[2], 2);
     enviarSensor(dataArr[3], 3);
     xSemaphoreTake(adsReadySem, pdMS_TO_TICKS(5));
     ads_readCurrent(dataArr, adsConversionDoneTimestamp);
+    dataArr[NUMBER_OF_SENSORS - 1].actuatorDuty_pct = -1.0f;
     enviarSensor(dataArr[NUMBER_OF_SENSORS - 1], NUMBER_OF_SENSORS - 1);
+
     float vArr[NUMBER_OF_SENSORS];
     for (int i = 0; i < NUMBER_OF_SENSORS; i++) vArr[i] = dataArr[i].busVoltage_V;
     calibracionTensionUpdate(vArr);

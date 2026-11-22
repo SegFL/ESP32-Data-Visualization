@@ -821,15 +821,15 @@ if(menu->id == 19) {
         if (sscanf(data.c_str(), "%d,%d,%d", &sensorRef, &numPuntos, &segundosPorPunto) == 3) {
             if (!calibracionRelativaInit(sensorRef, numPuntos, segundosPorPunto)) {
                 writeSerialComln(String("Error al iniciar calibracion relativa. Verifica:"));
-                writeSerialComln(String("  sensor_ref (INA219: 0-3, no el 4)"));
+                writeSerialComln(String("  sensor (INA219: 0-3; el 4 es la referencia)"));
                 writeSerialComln(String("  puntos(2-")       + String(CALIB_MAX_POINTS)       + String(")"));
                 writeSerialComln(String("  seg/punto(1-60)"));
             } else {
                 refrescarMenuActual();
             }
         } else {
-            writeSerialComln("Formato invalido. Use: <sensor_ref>,<puntos>,<seg_por_punto>");
-            writeSerialComln("Ejemplo: 1,6,10  (ref=INA219 1, 6 puntos, 10seg c/u)");
+            writeSerialComln("Formato invalido. Use: <sensor>,<puntos>,<seg_por_punto>");
+            writeSerialComln("Ejemplo: 1,6,10  (INA219 1 vs sensor 4, 6 puntos, 10seg c/u)");
         }
     }
 if (menu->id == 43) {
@@ -849,17 +849,17 @@ if (menu->id == 43) {
                             String(nuevo ? ": ACTIVADA" : ": DESACTIVADA"));
         } else if (strcmp(tipoStr, "r") == 0) {
             if (sensor == NUMBER_OF_SENSORS - 1) {
-                writeSerialComln("La relativa se selecciona por referencia INA219 (0-3)");
+                writeSerialComln("El sensor 4 es la referencia: no tiene relativa (use 0-3)");
                 return;
             }
-            if (getSensorCargaActivo() == sensor) {
-                setSensorCargaActivo(-1);
-                writeSerialComln(String("Relativa DESACTIVADA (ref ") + String(sensor) + ")");
-            } else if (setSensorCargaActivo(sensor)) {
-                writeSerialComln(String("Relativa ACTIVADA con ref ") + String(sensor));
-            } else {
-                writeSerialComln("Esa referencia no tiene tabla relativa activa");
+            bool nuevo = !getRelativeCalibFlag(sensor);
+            if (!setRelativeCalibFlag(sensor, nuevo)) {
+                writeSerialComln(String("El sensor ") + String(sensor) + String(" no tiene tabla relativa de corriente"));
+                return;
             }
+            if (!persistirFlagRelativa(sensor)) writeSerialComln("Flag NO persistido (error NVS)");
+            writeSerialComln(String("Relativa de corriente sensor ") + String(sensor) +
+                            String(nuevo ? " (vs sensor 4): ACTIVADA" : ": DESACTIVADA"));
             refrescarMenuActual();
         } else if (strcmp(tipoStr, "va") == 0) {
             bool nuevo = !getAbsoluteTensionFlag(sensor);
@@ -869,17 +869,17 @@ if (menu->id == 43) {
                             String(nuevo ? ": ACTIVADA" : ": DESACTIVADA"));
         } else if (strcmp(tipoStr, "vr") == 0) {
             if (sensor == NUMBER_OF_SENSORS - 1) {
-                writeSerialComln("La relativa se selecciona por referencia INA219 (0-3)");
+                writeSerialComln("El sensor 4 es la referencia: no tiene relativa (use 0-3)");
                 return;
             }
-            if (getTensionRefActiva() == sensor) {
-                setTensionRefActiva(-1);
-                writeSerialComln(String("Tension relativa DESACTIVADA (ref ") + String(sensor) + ")");
-            } else if (setTensionRefActiva(sensor)) {
-                writeSerialComln(String("Tension relativa ACTIVADA con ref ") + String(sensor));
-            } else {
-                writeSerialComln("Esa referencia no tiene tabla relativa de tension activa");
+            bool nuevo = !getRelativeTensionFlag(sensor);
+            if (!setRelativeTensionFlag(sensor, nuevo)) {
+                writeSerialComln(String("El sensor ") + String(sensor) + String(" no tiene tabla relativa de tension"));
+                return;
             }
+            if (!persistirFlagTensionRelativa(sensor)) writeSerialComln("Flag NO persistido (error NVS)");
+            writeSerialComln(String("Relativa de tension sensor ") + String(sensor) +
+                            String(nuevo ? " (vs sensor 4): ACTIVADA" : ": DESACTIVADA"));
         } else {
             writeSerialComln("Tipo invalido. Use a, r (corriente) o va, vr (tension)");
         }
@@ -1272,22 +1272,18 @@ static void onEnterNode(MenuNode* n) {
             }
         }break;
         case 43: {
-            const int refI = getSensorCargaActivo();     // -1 = ninguna
-            const int refV = getTensionRefActiva();      // -1 = ninguna
-            writeSerialComln("Estado de calibraciones (I = corriente, V = tension):");
+            writeSerialComln("Estado de calibraciones (I = corriente, V = tension). Referencia relativa: sensor 4");
             for (int i = 0; i < NUMBER_OF_SENSORS; i++) {
                 String li = String("Sensor ") + String(i) + String(" | I abs(a): ") +
                             (getAbsoluteCalibFlag(i) ? "ON" : "OFF");
                 String lv = String("         | V abs(va): ") +
                             (getAbsoluteTensionFlag(i) ? "ON" : "OFF");
                 if (i == NUMBER_OF_SENSORS - 1) {
-                    li += String(" | rel: usa ref ") + (refI >= 0 ? String(refI) : String("NINGUNA"));
-                    lv += String(" | rel: usa ref ") + (refV >= 0 ? String(refV) : String("NINGUNA"));
+                    li += String(" | rel: REFERENCIA");
+                    lv += String(" | rel: REFERENCIA");
                 } else {
-                    li += String(" | rel(r): tabla ") + (getRelativeCalibFlag(i) ? "VALIDA" : "NO") +
-                        (refI == i ? String(" (SELECCIONADA)") : String(""));
-                    lv += String(" | rel(vr): tabla ") + (getRelativeTensionFlag(i) ? "VALIDA" : "NO") +
-                        (refV == i ? String(" (SELECCIONADA)") : String(""));
+                    li += String(" | rel(r): ") + (getRelativeCalibFlag(i) ? "ON" : "OFF");
+                    lv += String(" | rel(vr): ") + (getRelativeTensionFlag(i) ? "ON" : "OFF");
                 }
                 writeSerialComln(li);
                 writeSerialComln(lv);
@@ -1352,18 +1348,18 @@ case 40: writeSerialComln("ABSOLUTA: corrige un sensor contra el valor real medi
                           "  -1 = saltear el punto   -2 = abortar\r\n"
                           "Escriba y presione 'ENTER'"); break;
 
-case 41: writeSerialComln("RELATIVA: corrige el sensor 4 (ACS712+ADS1115) contra un INA219 de referencia.\r\n"
-                          "  Corriente: <ref>,<puntos>,<seg>        (ej: 1,6,10)\r\n"
-                          "  Tension:   v,<ref>,<puntos>,<seg>      (ej: v,1,6,10)\r\n"
-                          "<ref> es un INA219 (0-3). En tension escriba la tension nominal por punto\r\n"
+case 41: writeSerialComln("RELATIVA: corrige un INA219 (0-3) contra el sensor 4 (ACS712+ADS1115), que es la referencia.\r\n"
+                          "  Corriente: <sensor>,<puntos>,<seg>     (ej: 1,6,10)  INA219 y sensor 4 en serie, sin DUT\r\n"
+                          "  Tension:   v,<sensor>,<puntos>,<seg>   (ej: v,1,6,10)\r\n"
+                          "<sensor> es un INA219 (0-3). En tension escriba la tension nominal por punto\r\n"
                           "  (solo informativa)  -1 = saltear el punto   -2 = abortar\r\n"
                           "Escriba y presione 'ENTER'"); break;
 
 case 43: writeSerialComln("Cada orden ALTERNA entre ACTIVADA y DESACTIVADA: <sensor>,<tipo>\r\n"
                           "  a  = absoluta  de corriente      va = absoluta  de tension\r\n"
                           "  r  = relativa  de corriente      vr = relativa  de tension\r\n"
-                          "En r y vr el sensor es la referencia INA219 (0-3), y solo una a la vez.\r\n"
-                          "La relativa corrige siempre al sensor 4. Ej: 4,a  4,va  1,r  1,vr\r\n"
+                          "r y vr solo para INA219 (0-3); pueden estar activas varias a la vez.\r\n"
+                          "La relativa lleva cada INA219 a la escala del sensor 4. Ej: 4,a  4,va  1,r  1,vr\r\n"
                           "Escriba y presione 'ENTER'"); break;
             case 44: writeSerialComln("Ingrese <sensor>,<0/1> para desactivar/activar el envio de datos del sensor");break;
             case 45: writeSerialComln("Ingrese <pin> para borrar la identificacion del canal y presione 'ENTER'"); break;
@@ -1707,3 +1703,4 @@ void refrescarMenuActual() {
 }
 
 
+ 
