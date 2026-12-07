@@ -17,7 +17,7 @@ typedef enum {
 
 // Definición del typedef para un punto con dos enteros
 typedef struct {
-    int tiempo;
+    int tiempo;        // centesimas de segundo (antes: segundos). Ver TIME_UNIT_MS
     float value;
     aproximation_point_type_t type; 
 } point_t;
@@ -44,12 +44,18 @@ typedef struct {
     uint32_t timestamp;
     bool enabled;
     linear_parameters_t linear_parameters;//Parametros
+    uint16_t repeticiones;      // Cantidad total de veces que se ejecuta la curva (1 = una sola vez)
+    uint16_t repeticionActual;  // Repeticion en curso, 0 .. repeticiones-1
 } curve_t;
+
+// Rango admitido para la cantidad de repeticiones (entra en uint16_t)
+#define CURVE_REPETICIONES_MIN 1
+#define CURVE_REPETICIONES_MAX 10000
 
 
 
 int createCurve(int pin);
-int addPointToCurve(int curveId, int tiempo, float value,aproximation_point_type_t type);
+int addPointToCurve(int curveId, float tiempo_s, float value,aproximation_point_type_t type); // tiempo_s en segundos, admite decimales
 void UpdateCurve(curve_t *curve) ;
 curve_t** newCurveArray(int size);
 void printCurves();
@@ -66,7 +72,7 @@ bool deleteCurveNVS(const char* key);
 void printCurve(curve_t* c) ;
 bool printCurveFromNvs(const char* key);
 void printPinToCurve();
-bool asociarCurvaAPin(int curveId, int pin);
+bool asociarCurvaAPin(int curveId, int pin, long repeticiones = 1); // repeticiones en [CURVE_REPETICIONES_MIN, CURVE_REPETICIONES_MAX]
 int getCurveArraySize();
 int loadIDsavedNVS(void);
 bool checkLimits(int pin, float I, float V, float P);
@@ -75,4 +81,5 @@ void printAllCurvesNvs();
 int getPosWithId(int curveId);
 void printLimits(int curveId);
 void printAllLimits();
+void desasociarCurvaDePin(int pin);
 #endif // SIMULADORCURVAS_H

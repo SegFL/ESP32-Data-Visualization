@@ -74,6 +74,12 @@ void clearScreen() {
     writeSerialCom("\033[2J\033[H");  // Borra pantalla ANSI
 }
 
+// Borra historial (ED 3), pantalla (ED 2) y lleva el cursor a 1;1.
+// Usar solo al entrar a un menu distinto.
+void clearScreenAndHistory() {
+    writeSerialCom("\033[3J\033[2J\033[H");
+}
+
 void moveCursor(int row, int col) {
     char buffer[10];
     snprintf(buffer, sizeof(buffer), "\033[%d;%dH", row, col);

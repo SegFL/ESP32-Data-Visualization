@@ -16,6 +16,7 @@ void writeSerialComln(String data);
 int serialComAvailable();
 
 void clearScreen();
+void clearScreenAndHistory();
 
 void serialComInit();
 char readSerialChar();

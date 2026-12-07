@@ -56,6 +56,10 @@ float duty_percent = 0.0f;
 
 static void cargarLUTFeedforward(int index);
 
+// Filtro de la medicion por canal. Antes era static local de getDCPID();
+// se movio a ambito de archivo para poder resetearlo desde PID_ResetState().
+static float meas_filtered[NUMBER_OF_SENSORS] = {0.0f};
+
 void PID_Init(int index, float kp, float ki, float kd, float ts) {
     if (index < 0 || index >= NUMBER_OF_SENSORS) return;
 
@@ -74,7 +78,6 @@ void PID_Init(int index, float kp, float ki, float kd, float ts) {
 
 // ====== Función de control ======
 float getDCPID(float setPoint, int index) {
-    static float meas_filtered[NUMBER_OF_SENSORS] = {0.0f};
 
 
     //writeSerialComln(String("Ejecutando PID para referencia ") + String(setPoint) + String(" mA en index ") + String(index));
@@ -362,4 +365,18 @@ static void cargarLUTFeedforward(int index) {
 
     free(datos);
     writeSerialComln(String("LUT canal ") + String(index) + String(": ") + String(maxPuntos) + String(" puntos cargados"));
+}
+
+
+// Carga virtual 5: resetea el estado dinamico del lazo sin modificar las ganancias.
+// Se llama desde la tarea de control (CargaElectronicaUpdate) al activar/desactivar
+// el modo paralelo, para que ambos lazos arranquen sin integral acumulada.
+bool PID_ResetState(int index) {
+    if (index < 0 || index >= NUMBER_OF_SENSORS) return false;
+    pid[index].integral        = 0.0f;
+    pid[index].error_prev      = 0.0f;
+    pid[index].duty            = 0.0f;
+    pid[index].use_feedforward = false;
+    meas_filtered[index]       = getLastCurrentData(index);
+    return true;
 }

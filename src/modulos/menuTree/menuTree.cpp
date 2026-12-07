@@ -89,6 +89,12 @@ MenuNode* menuInit() {
         MenuNode* child11 = create_node("Modificar el valor maximo de corriente", '4',11);
         add_child(child5, child11);
 
+        MenuNode* child46 = create_node("Carga 5: cargas 2 y 3 en paralelo (activar/desactivar)", '5',46);
+        add_child(child5, child46);
+
+        MenuNode* child47 = create_node("Protecciones: ver estado y resetear", '6',47);
+        add_child(child5, child47);
+
 
     MenuNode* child6 = create_node("Envio de datos", '4',6);
     add_child(root, child6);

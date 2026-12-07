@@ -168,12 +168,27 @@ float getLastPowerData(int index) {
     return val;
 }
 
+// Lectura de I, V y P de la MISMA muestra (un solo take del mutex).
+// Usada por las protecciones: si el mutex no se obtiene devuelve false y el
+// llamador conserva su estado (no se toma un 0 falso como medicion valida).
+bool getLastMeasurement(int index, float* current_mA, float* busVoltage_V, float* power_mW) {
+    if (index < 0 || index >= NUMBER_OF_SENSORS) return false;
+    if (xSemaphoreTake(currentMutex, pdMS_TO_TICKS(2)) != pdTRUE) return false;
+    if (current_mA)   *current_mA   = lastCurrent_mA[index];
+    if (busVoltage_V) *busVoltage_V = lastBusVoltage_V[index];
+    if (power_mW)     *power_mW     = lastPower_mW[index];
+    xSemaphoreGive(currentMutex);
+    return true;
+}
+
 bool getSensorState(uint8_t index) {
     if (index < NUMBER_OF_SENSORS) return sensorInUse[index];
     return false;
 }
 
 bool setSensorState(uint8_t index, bool state) {
-    if (index < NUMBER_OF_SENSORS) sensorInUse[index] = state;
-    return sensorInUse[index] = state;
+    // Antes escribia sensorInUse[index] aun con index fuera de rango (p.ej. 5)
+    if (index >= NUMBER_OF_SENSORS) return false;
+    sensorInUse[index] = state;
+    return state;
 }

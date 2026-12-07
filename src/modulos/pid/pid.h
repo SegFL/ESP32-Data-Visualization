@@ -19,3 +19,9 @@ void PID_EnableFeedforward(int index);
 
 bool setPIDMode(int index, char mode);
 char getPIDMode(int index);
+
+// Carga virtual 5: declaracion que faltaba (la funcion existe en pid.cpp con indice)
+void setPIDTs(int index, float ts);
+// Resetea SOLO el estado interno (integral, error previo, duty, feedforward pendiente,
+// filtro de medicion). NO toca Kp/Ki/Kd/Ts (a diferencia de resetPID()).
+bool PID_ResetState(int index);

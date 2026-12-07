@@ -542,7 +542,7 @@ void ads_readCurrent(ADCData dataArr[NUMBER_OF_SENSORS], uint32_t timestamp) {
 
     if (vA1 >= 0.15f) {
         const float cur = applyCurrentCalib(s, acs_current_mA(s, D, vA1));
-        meas_filtered[s] = 0.5f * cur + 0.5f * meas_filtered[s];
+        meas_filtered[s] = 0.1f * cur + 0.9f * meas_filtered[s];
 
     }                                                        // si no, conserva el último valor
     dataArr[s].shuntVoltage_mV = 0.0f;

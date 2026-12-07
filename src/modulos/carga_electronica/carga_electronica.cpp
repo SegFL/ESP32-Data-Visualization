@@ -111,6 +111,90 @@ void PWMSetCurveMode(curve_mode_t state, int index);
 static float calcularPromedio(float* muestras, int total);
 static float getMaxDutyEfectivo(int i);
 
+
+// ============================================================
+// CARGA VIRTUAL 5 — ESTADO
+// ============================================================
+// Toda la transicion (copia de PID, reset, restauracion) se ejecuta dentro de la
+// tarea de control (CargaElectronicaUpdate), nunca desde la tarea de UI, para que
+// el lazo no lea parametros a medio copiar. La UI solo deja un pedido.
+typedef enum { CARGA5_SIN_PEDIDO = 0, CARGA5_PEDIDO_ACTIVAR, CARGA5_PEDIDO_DESACTIVAR } carga5Pedido_t;
+
+typedef struct {
+    volatile bool           activa;
+    volatile carga5Pedido_t pedido;
+    volatile float          refTotal_mA;     // referencia manual total (-1 = apagada)
+    volatile bool           ffPendiente;     // cambio de referencia manual -> feedforward en ambas
+    volatile curve_mode_t   curveMode;       // solo RAM, no se persiste
+    // Backup de la carga B (se restaura al desactivar). No se guarda nada en NVS.
+    float                   bkKp, bkKi, bkKd, bkTs;
+    char                    bkPidMode;
+    modoFuncionamiento_t    bkModo;
+    bool                    bkFF;
+    // Deteccion de saturacion
+    int                     ciclosSat[2];
+    unsigned long           ultimoAvisoSatMs;
+} Carga5_t;
+
+static Carga5_t carga5 = {};
+
+static inline bool esCargaEsclava(int i) {
+    return (i == CARGA5_ESCLAVA_A || i == CARGA5_ESCLAVA_B);
+}
+static void  carga5ProcesarPedido();
+static float carga5CalcularRefMitad();
+static void  carga5DetectarSaturacion(int i, float dutyPedido, float maxDuty, float refMitad);
+
+#define CARGA5_CICLOS_SAT_AVISO   20      // ~1 s con TaskSensors a 50 ms
+#define CARGA5_PERIODO_AVISO_MS   5000UL
+
+
+// ============================================================
+// PROTECCIONES POR CANAL — ESTADO
+// ============================================================
+// Limites fijos por firmware (no configurables por el usuario, no van a NVS).
+// La evaluacion, el latch y el reset se ejecutan SOLO en la tarea de control
+// (core 1). La UI (core 0) solo deja un pedido de reset (bitmask atomico) y lee
+// el estado para imprimirlo.
+#define PROT_CICLOS_DISPARO  1   // muestras consecutivas fuera de limite para disparar (1 = inmediato, 50 ms c/u)
+
+#define PROT_CAUSA_V  0x01
+#define PROT_CAUSA_I  0x02
+#define PROT_CAUSA_P  0x04
+
+typedef struct {
+    float       Vmax_V;
+    float       Imax_mA;
+    float       Pmax_W;
+    uint32_t    mascaraCargas;   // bit i = carga i que se apaga si dispara este sensor
+    const char* nombre;
+} ProtLimite_t;
+
+static_assert(NUMBER_OF_SENSORS == 5, "Revisar la tabla protLimites[] si cambia la cantidad de sensores");
+
+static const ProtLimite_t protLimites[NUMBER_OF_SENSORS] = {
+    { 12.0f,  2000.0f,  12.0f, (1u << 0), "Sensor 0 (INA219 0x40, carga 0)" },
+    { 12.0f,  2000.0f,  12.0f, (1u << 1), "Sensor 1 (INA219 0x41, carga 1)" },
+    { 22.0f,  5500.0f,  65.0f, (1u << 2), "Sensor 2 (INA219 0x44, carga 2)" },
+    { 22.0f,  5500.0f,  65.0f, (1u << 3), "Sensor 3 (INA219 0x45, carga 3)" },
+    { 40.0f, 11000.0f, 400.0f, 0x0Fu,     "Sensor 4 (ADS1115+ACS712 0x48, entrada)" },
+};
+
+typedef struct {
+    volatile bool     disparado;
+    volatile uint8_t  causa;          // PROT_CAUSA_*
+    volatile float    V_V, I_mA, P_W; // valores medidos al disparar
+    volatile uint32_t cargas;         // cargas apagadas por este disparo
+    volatile uint32_t t_ms;
+} ProtEstado_t;
+
+static ProtEstado_t      protEstado[NUMBER_OF_SENSORS] = {};
+static uint8_t           protCiclos[NUMBER_OF_SENSORS] = {0};
+static volatile uint32_t protCargasBloqueadas = 0;  // bit i = carga i con duty forzado a 0
+static volatile uint32_t protPedidoReset      = 0;  // bit s = reset pedido para el sensor s
+
+static void proteccionesUpdate(bool carga5On);
+
 void CargaElectronicaInit(){
 
   // Configuración del canal PWM con frecuencia y resolución
@@ -266,10 +350,26 @@ void cargarConfiguracionNvs() {
 
 void CargaElectronicaUpdate(){
 
-
+  // Carga virtual 5: aplicar activacion/desactivacion pendiente y calcular la
+  // referencia de cada mitad UNA vez por ciclo, antes del lazo, para que las
+  // cargas 2 y 3 reciban el mismo setpoint en el mismo ciclo.
+  carga5ProcesarPedido();
+  // Protecciones por canal: antes de calcular referencias, para que un disparo
+  // apague la carga en este mismo ciclo (duty 0 inmediato + latch).
+  proteccionesUpdate(carga5.activa);
+  const bool  carga5On       = carga5.activa;
+  const float carga5RefMitad = carga5On ? carga5CalcularRefMitad() : -1.0f;
 
   for(int i=0;i<NUMBER_OF_ELECTRONIC_LOADS;i++){
 
+    // Carga apagada por proteccion (latch): duty 0 sin pasar por el PID, asi
+    // el integrador no acumula error mientras la carga esta forzada a 0.
+    if (protCargasBloqueadas & (1u << i)) {
+        pwmValue[i] = 0;
+        ledcWrite(pwmConfig[i].channel, 0);
+        dutyAplicadoPct[i] = 0.0f;
+        continue;
+    }
 
     float dutyCycleAux = 0.0f;
     float referenceCurrent = 0.0f; // mA
@@ -277,6 +377,10 @@ void CargaElectronicaUpdate(){
     char parameter = '0';
     
     // Selección de referencia
+    if (carga5On && esCargaEsclava(i)) {
+        // Esclava de la carga 5: ignora su curveMode y su referencia manual propia
+        referenceCurrent = carga5RefMitad;
+    } else
     switch(curveMode[i]){
       // Usar siempre valor manual
       case OFF_t:
@@ -285,8 +389,12 @@ void CargaElectronicaUpdate(){
         //if(i==3) writeSerialComln(String("Modo OFF - Referencia manual: ") + String(referenceCurrent) + String(" mA"));
         break;
         case ON_t: {
-          if (checkLimits(i, getLastCurrentData(i) / 1000, 0, 0)) {
-              // límite superado
+          {
+              // Limites de usuario de la curva, con V, I y P reales (antes V=P=0)
+              float I_mA = 0.0f, V_V = 0.0f, P_mW = 0.0f;
+              if (getLastMeasurement(i, &I_mA, &V_V, &P_mW)) {
+                  checkLimits(i, I_mA / 1000.0f, V_V, P_mW / 1000.0f);
+              }
           }
 
 
@@ -316,6 +424,10 @@ void CargaElectronicaUpdate(){
     // Selección de modo de funcionamiento
     if (referenceCurrent == -1.0f) {
         dutyCycleAux = MIN_DUTY;
+        // Carga apagada (-1): getDCPID() no se llama en esta rama, asi que su propio
+        // reset nunca corria. Se limpia el estado del PID (integral, error previo,
+        // duty, feedforward pendiente, filtro) para que al reencender no arrastre error.
+        PID_ResetState(i);
     } else {
         switch(modoFuncionamiento[i]){
         case PID:  
@@ -333,7 +445,7 @@ void CargaElectronicaUpdate(){
             if (feedforwardEnabled[i]) {
                 dutyCycleAux = feedforward(referenceCurrent, i);
             } else {
-                dutyCycleAux = getDCDirecto(referenceCurrent)*10.0f; // o la lógica que corresponda 
+                dutyCycleAux = getDCDirecto(referenceCurrent); // valor ingresado = duty en % (2,3 -> 3%)
             }
             break;
         default:   
@@ -345,6 +457,9 @@ void CargaElectronicaUpdate(){
 
     //Clamp del duty para asegurar que esté dentro de los límites permitidos 
     float maxDuty = getMaxDutyEfectivo(i);
+    if (carga5On && esCargaEsclava(i)) {
+        carga5DetectarSaturacion(i, dutyCycleAux, maxDuty, carga5RefMitad);
+    }
     if (dutyCycleAux > maxDuty) dutyCycleAux = maxDuty;
     if (dutyCycleAux < 0.0f)    dutyCycleAux = 0.0f;
 
@@ -428,7 +543,18 @@ float PWMSetDC(float currentRef,int index) {
 
 
 void PWMSetCurveMode(curve_mode_t state, int index){
+  if(index == CARGA_VIRTUAL_PARALELO){
+      // Solo RAM: al reiniciar la carga 5 arranca desactivada y en modo manual
+      if(!carga5.activa){
+          writeSerialComln("CARGA5: no esta activa. Activela antes de cambiar su modo de curva");
+          return;
+      }
+      if(state == OFF_t) carga5.refTotal_mA = -1.0f; // al salir de curva queda apagada
+      carga5.curveMode = state;
+      return;
+  }
   if(index<0 || index>=NUMBER_OF_ELECTRONIC_LOADS) return;
+  if(carga5BloqueaCanal(index)) return;
   // Guardar en NVS
   char key[32];
   makeKey(key, MODO_CURVA, index);
@@ -450,6 +576,14 @@ void printCargaElectronica(){
 
 bool PWMSetFrequency(int frecuencies, int index){
     if(index < 0 || index >= NUMBER_OF_ELECTRONIC_LOADS) return false;
+    if(carga5BloqueaCanal(index)) return false;
+    // Los canales 2 y 3 comparten timer: cambiar la frecuencia de otro canal con
+    // el mismo timer tambien afectaria a las esclavas.
+    if(carga5.activa && (pwmConfig[index].timer == pwmConfig[CARGA5_ESCLAVA_A].timer ||
+                         pwmConfig[index].timer == pwmConfig[CARGA5_ESCLAVA_B].timer)){
+        writeSerialComln("CARGA5 activa: ese canal comparte timer con las cargas 2/3. Comando ignorado");
+        return false;
+    }
 
     int timer = pwmConfig[index].timer;
     
@@ -492,6 +626,7 @@ bool PWMSetFrequency(int frecuencies, int index){
 }
 bool PWMSetMaxDC(float dc,int index){
     if (index < 0 || index >= NUMBER_OF_ELECTRONIC_LOADS) return false;
+    if (carga5BloqueaCanal(index)) return false;
     if (dc < 0.0f || dc > pwmConfig[index].max_duty_hw_pct) return false;
     max_dc_value[index] = dc;
 
@@ -511,6 +646,7 @@ bool PWMSetMaxDC(float dc,int index){
 
 bool setControlMode(modoFuncionamiento_t mode, int index){
   if(index<0 || index>=NUMBER_OF_ELECTRONIC_LOADS) return false;
+  if(carga5BloqueaCanal(index)) return false;
   // Guardar en NVS
   char key[32];
   makeKey(key, MODO_FUNCIONAMIENTO_NVS_KEY, index);
@@ -543,6 +679,26 @@ modoFuncionamiento_t getModoFuncionamiento(int index){
 
 // Nuevo: setter para referencia manual de corriente (mA) usada por PID y curva en modo OFF
 bool setCurrentReference_mA(float reference, int index){
+    // Carga bloqueada por proteccion: se rechaza cualquier referencia >= 0 (-1 = apagar se acepta)
+    if (reference >= 0.0f && proteccionCargaBloqueada(index)) {
+        writeSerialComln(String("PROTECCION: la carga ") + String(index) +
+                         String(" esta bloqueada. Resetee desde Configuracion manual -> 6"));
+        return false;
+    }
+    if(index == CARGA_VIRTUAL_PARALELO) {
+        if(!carga5.activa) {
+            writeSerialComln("CARGA5: no esta activa. Activela desde el menu de configuracion manual");
+            return false;
+        }
+        if(reference < -1.0f || (reference > -1.0f && reference < 0.0f) || reference > carga5GetMaxRef_mA()) {
+            writeSerialComln(String("CARGA5: referencia invalida. Use -1 o 0..") + String(carga5GetMaxRef_mA(), 0) + String(" mA"));
+            return false;
+        }
+        if(reference >= 0.0f && reference != carga5.refTotal_mA) carga5.ffPendiente = true;
+        carga5.refTotal_mA = reference;   // la tarea de control la divide entre 2 y 3
+        return true;
+    }
+    if(carga5BloqueaCanal(index)) return false;
     if(index < 0 || index >= NUMBER_OF_ELECTRONIC_LOADS) {
         writeSerialComln(String("ERROR: Index fuera de rango: ") + String(index));
         return false;
@@ -569,7 +725,7 @@ bool setCurrentReference_mA(float reference, int index){
 //Mapea la referencia de corriente directa al duty cycle
 float getDCDirecto(float ref){
   if(ref<0.0f) return 0.0f;
-    return ref; // Convertir mA a %
+    return ref; // En modo NONE sin feedforward el valor ingresado es directamente duty en %
 }
 
 
@@ -592,11 +748,13 @@ static void makeKey(char *out, const char *base, int index) {
 
 
 curve_mode_t getCurveMode(int index){
+    if(index == CARGA_VIRTUAL_PARALELO) return carga5.curveMode;
     if(index<0 || index>=NUMBER_OF_ELECTRONIC_LOADS) return OFF_t;
     return curveMode[index];
 }
 
 float getCurrentReference_mA(int index){
+    if(index == CARGA_VIRTUAL_PARALELO) return carga5.refTotal_mA;
     if(index<0 || index>=NUMBER_OF_ELECTRONIC_LOADS) return 0.0f;
     return currentReference_mA[index];
 }
@@ -614,6 +772,7 @@ static int calcularMaxDuty(int resolution) {
 
 bool setFeedforwardEnabled(bool enabled, int index) {
     if (index < 0 || index >= NUMBER_OF_ELECTRONIC_LOADS) return false;
+    if (carga5BloqueaCanal(index)) return false;
     feedforwardEnabled[index] = enabled;
     return true;
 }
@@ -824,6 +983,7 @@ bool identificacionInit(int pin, int numPuntos, int tiempo_por_punto_s) {
         writeSerialComln(String("identificacionInit: pin invalido"));
         return false;
     }
+    if (carga5BloqueaCanal(pin)) return false;
     if (numPuntos < 2) {
         writeSerialComln(String("identificacionInit: se necesitan al menos 2 puntos"));
         return false;
@@ -938,15 +1098,15 @@ bool identificacionInit(int pin, int numPuntos, int tiempo_por_punto_s) {
     id->curveId = curveId;
 
     // Punto 0: standby en duty=0 durante IDENT_TIEMPO_STANDBY_S segundos
-    // getDCDirecto hace duty = 10*ref → para duty=0, ref=0
+    // getDCDirecto hace duty = ref (en %) → para duty=0, ref=0
     addPointToCurve(curveId, IDENT_TIEMPO_STANDBY_S, 0.0f, STEP);
 
     // Puntos 1..N: un punto por cada duty del vector
-    // getDCDirecto hace duty = 10*ref → ref = duty/10
+    // getDCDirecto hace duty = ref (en %) → ref = duty
     int tiempoAcumulado = IDENT_TIEMPO_STANDBY_S;
     for (int i = 0; i < numPuntos; i++) {
         tiempoAcumulado += tiempo_por_punto_s;
-        float refValue = id->dutyValues[i] / 10.0f; // compensar el *10 de getDCDirecto
+        float refValue = id->dutyValues[i]; // getDCDirecto ya interpreta el valor como duty en %
         addPointToCurve(curveId, tiempoAcumulado, refValue, STEP);
     }
     // ── 7a. Asociar la curva al canal ──
@@ -1134,4 +1294,404 @@ int getDutyCycle(int index) {
 float getDutyAplicadoPct(int index) {
     if (index < 0 || index >= NUMBER_OF_ELECTRONIC_LOADS) return -1.0f;
     return dutyAplicadoPct[index];
+}
+
+
+// ============================================================
+// CARGA VIRTUAL 5 — IMPLEMENTACION
+// ============================================================
+
+float carga5GetMaxRef_mA() {
+    return maxCurrent_mA[CARGA5_ESCLAVA_A] + maxCurrent_mA[CARGA5_ESCLAVA_B];
+}
+
+bool carga5Activa() {
+    return carga5.activa || carga5.pedido == CARGA5_PEDIDO_ACTIVAR;
+}
+
+bool carga5BloqueaCanal(int index) {
+    if (!esCargaEsclava(index) || !carga5Activa()) return false;
+    writeSerialComln(String("CARGA5 activa: comando para la carga ") + String(index) +
+                     String(" ignorado. Desactive la carga 5 primero"));
+    return true;
+}
+
+// Se ejecuta en la tarea de UI: solo valida y deja el pedido.
+bool carga5SolicitarActivacion() {
+    const int A = CARGA5_ESCLAVA_A, B = CARGA5_ESCLAVA_B;
+    if (carga5Activa()) {
+        writeSerialComln("CARGA5: ya esta activa");
+        return false;
+    }
+    bool ok = true;
+    for (int k = 0; k < 2; k++) {
+        int c = (k == 0) ? A : B;
+        if (curveMode[c] == ON_t) {
+            writeSerialComln(String("CARGA5: la carga ") + String(c) + String(" esta en modo curva. Desactivelo primero"));
+            ok = false;
+        }
+        if (isIdentificacionRunning(c)) {
+            writeSerialComln(String("CARGA5: identificacion en curso en la carga ") + String(c));
+            ok = false;
+        }
+        if (calibracionActiva(c)) {
+            writeSerialComln(String("CARGA5: calibracion en curso en la carga ") + String(c));
+            ok = false;
+        }
+    }
+    if (proteccionCargaBloqueada(A) || proteccionCargaBloqueada(B)) {
+        writeSerialComln("CARGA5: la carga 2 o 3 esta bloqueada por proteccion. Resetee la proteccion primero");
+        ok = false;
+    }
+    // Solo modo corriente con PID: en NONE la referencia se interpreta como duty
+    // y dividirla por 2 no reparte corriente.
+    if (modoFuncionamiento[A] != PID || getPIDMode(A) != 'i') {
+        writeSerialComln(String("CARGA5: la carga ") + String(A) +
+                         String(" debe estar en modo PID y variable corriente ('i'). Sus parametros se copian a la ") + String(B));
+        ok = false;
+    }
+    if (!ok) return false;
+
+    if (getMaxDutyEfectivo(A) != getMaxDutyEfectivo(B)) {
+        writeSerialComln(String("CARGA5 AVISO: duty maximo distinto entre carga ") + String(A) + String(" (") +
+                         String(getMaxDutyEfectivo(A), 1) + String("%) y ") + String(B) + String(" (") +
+                         String(getMaxDutyEfectivo(B), 1) + String("%). Pueden saturar a distinta corriente"));
+    }
+    carga5.pedido = CARGA5_PEDIDO_ACTIVAR;
+    return true;
+}
+
+bool carga5SolicitarDesactivacion() {
+    if (!carga5Activa()) {
+        writeSerialComln("CARGA5: no esta activa");
+        return false;
+    }
+    carga5.pedido = CARGA5_PEDIDO_DESACTIVAR;
+    return true;
+}
+
+// Se ejecuta en la tarea de control, al inicio de CargaElectronicaUpdate().
+static void carga5ProcesarPedido() {
+    const int A = CARGA5_ESCLAVA_A, B = CARGA5_ESCLAVA_B;
+    carga5Pedido_t pedido = carga5.pedido;
+    if (pedido == CARGA5_SIN_PEDIDO) return;
+    carga5.pedido = CARGA5_SIN_PEDIDO;
+
+    if (pedido == CARGA5_PEDIDO_ACTIVAR && !carga5.activa) {
+        // Backup de B (solo RAM)
+        getPIDParams(B, &carga5.bkKp, &carga5.bkKi, &carga5.bkKd);
+        carga5.bkTs      = getPIDTs(B);
+        carga5.bkPidMode = getPIDMode(B);
+        carga5.bkModo    = modoFuncionamiento[B];
+        carga5.bkFF      = feedforwardEnabled[B];
+
+        // Copia A -> B sin pasar por setters que escriben NVS
+        float kp, ki, kd;
+        getPIDParams(A, &kp, &ki, &kd);
+        setPIDParams(B, kp, ki, kd);
+        setPIDTs(B, getPIDTs(A));
+        setPIDMode(B, 'i');
+        modoFuncionamiento[B] = PID;                    // RAM, no NVS
+        feedforwardEnabled[B] = feedforwardEnabled[A];  // RAM (nunca se persiste)
+
+        // Arranque limpio: ambas apagadas y sin integral acumulada
+        carga5.refTotal_mA      = -1.0f;
+        carga5.curveMode        = OFF_t;
+        carga5.ffPendiente      = false;
+        carga5.ciclosSat[0]     = carga5.ciclosSat[1] = 0;
+        carga5.ultimoAvisoSatMs = 0;
+        currentReference_mA[A]  = -1.0f;
+        currentReference_mA[B]  = -1.0f;
+        PID_ResetState(A);
+        PID_ResetState(B);
+        carga5.activa = true;
+
+        writeSerialComln(String("CARGA5 ACTIVADA: cargas ") + String(A) + String(" y ") + String(B) +
+                         String(" en paralelo. PID de ") + String(A) + String(" copiado a ") + String(B) +
+                         String(" (Kp=") + String(kp, 3) + String(" Ki=") + String(ki, 3) + String(" Kd=") + String(kd, 3) + String(")"));
+        return;
+    }
+
+    if (pedido == CARGA5_PEDIDO_DESACTIVAR && carga5.activa) {
+        carga5.activa = false;   // a partir de aca el lazo vuelve a tratar 2 y 3 por separado
+
+        // Terminar la curva asociada a la 5, si la hay
+        desasociarCurvaDePin(CARGA_VIRTUAL_PARALELO);
+        carga5.curveMode   = OFF_t;
+        carga5.refTotal_mA = -1.0f;
+        carga5.ffPendiente = false;
+
+        // Apagar ambas cargas
+        currentReference_mA[A] = -1.0f;
+        currentReference_mA[B] = -1.0f;
+
+        // Restaurar B
+        setPIDParams(B, carga5.bkKp, carga5.bkKi, carga5.bkKd);
+        setPIDTs(B, carga5.bkTs);
+        setPIDMode(B, carga5.bkPidMode);
+        modoFuncionamiento[B] = carga5.bkModo;
+        feedforwardEnabled[B] = carga5.bkFF;
+        PID_ResetState(A);
+        PID_ResetState(B);
+
+        writeSerialComln(String("CARGA5 DESACTIVADA: cargas ") + String(A) + String(" y ") + String(B) +
+                         String(" apagadas (-1). Parametros originales de la ") + String(B) + String(" restaurados"));
+    }
+}
+
+// Devuelve la referencia de cada mitad (mA) o -1 si la 5 esta apagada.
+// Tambien escribe currentReference_mA[2/3] para que LEDs y getCurrentReference_mA()
+// reflejen la referencia real de cada canal.
+static float carga5CalcularRefMitad() {
+    const int A = CARGA5_ESCLAVA_A, B = CARGA5_ESCLAVA_B;
+    float total;
+    bool  dispararFF = false;
+
+    if (carga5.curveMode == ON_t) {
+        // Limites de usuario de la curva de la carga 5: I y P suman, V promedio (misma fuente)
+        float Ia = 0, Va = 0, Pa = 0, Ib = 0, Vb = 0, Pb = 0;
+        if (getLastMeasurement(A, &Ia, &Va, &Pa) && getLastMeasurement(B, &Ib, &Vb, &Pb)) {
+            checkLimits(CARGA_VIRTUAL_PARALELO, (Ia + Ib) / 1000.0f, 0.5f * (Va + Vb), (Pa + Pb) / 1000.0f);
+        }
+        bool isNewStep = false;
+        float v = getCurveValue(CARGA_VIRTUAL_PARALELO, &isNewStep);
+        total = (v != -1) ? v : 0.0f;          // misma semantica que los canales reales
+        if (total < 0.0f) total = 0.0f;
+        dispararFF = isNewStep;
+    } else {
+        total = carga5.refTotal_mA;
+        if (carga5.ffPendiente) {
+            carga5.ffPendiente = false;
+            dispararFF = (total >= 0.0f);
+        }
+    }
+
+    float mitad = (total == -1.0f) ? -1.0f : total * 0.5f;
+    currentReference_mA[A] = mitad;
+    currentReference_mA[B] = mitad;
+
+    // Feedforward en ambas en el mismo ciclo (B tiene copiado el flag de A)
+    if (dispararFF && mitad >= 0.0f && feedforwardEnabled[A]) {
+        PID_EnableFeedforward(A);
+        PID_EnableFeedforward(B);
+    }
+    return mitad;
+}
+
+// Avisa (con limite de frecuencia) si una esclava queda en duty maximo sin alcanzar
+// su mitad: en ese caso la otra NO compensa y la corriente total queda corta.
+static void carga5DetectarSaturacion(int i, float dutyPedido, float maxDuty, float refMitad) {
+    int k = (i == CARGA5_ESCLAVA_A) ? 0 : 1;
+    if (refMitad <= 0.0f) { carga5.ciclosSat[k] = 0; return; }
+
+    bool saturada = (dutyPedido >= maxDuty) && (getLastCurrentData(i) < 0.95f * refMitad);
+    carga5.ciclosSat[k] = saturada ? carga5.ciclosSat[k] + 1 : 0;
+
+    if (carga5.ciclosSat[k] >= CARGA5_CICLOS_SAT_AVISO) {
+        unsigned long ahora = millis();
+        if (carga5.ultimoAvisoSatMs == 0 || (ahora - carga5.ultimoAvisoSatMs) >= CARGA5_PERIODO_AVISO_MS) {
+            carga5.ultimoAvisoSatMs = ahora;
+            writeSerialComln(String("CARGA5 AVISO: carga ") + String(i) + String(" saturada (duty ") +
+                             String(maxDuty, 1) + String("%), mide ") + String(getLastCurrentData(i), 0) +
+                             String(" mA de ") + String(refMitad, 0) + String(" mA. La corriente total queda por debajo de la referencia"));
+        }
+    }
+}
+
+void carga5ImprimirEstado() {
+    const int A = CARGA5_ESCLAVA_A, B = CARGA5_ESCLAVA_B;
+    if (!carga5Activa()) {
+        writeSerialComln(String("Carga 5 (paralelo ") + String(A) + String("+") + String(B) + String("): DESACTIVADA                                        "));
+        return;
+    }
+    writeSerialComln(String("Carga 5 (paralelo ") + String(A) + String("+") + String(B) + String("): ACTIVA") +
+                     String(carga5.curveMode == ON_t ? " - Modo Curva" : " - Modo Manual") +
+                     String(" - Ref total: ") + String(carga5.refTotal_mA, 0) + String(" mA") +
+                     String(" - Medida: ") + String(getLastCurrentData(A) + getLastCurrentData(B), 0) + String(" mA          "));
+}
+
+
+// ============================================================
+// PROTECCIONES POR CANAL — IMPLEMENTACION
+// ============================================================
+
+static String protCausaStr(uint8_t c) {
+    String r;
+    if (c & PROT_CAUSA_V) r += " V>Vmax";
+    if (c & PROT_CAUSA_I) r += " I>Imax";
+    if (c & PROT_CAUSA_P) r += " P>Pmax";
+    return r;
+}
+
+static String protCargasStr(uint32_t m) {
+    String r;
+    for (int i = 0; i < NUMBER_OF_ELECTRONIC_LOADS; i++) {
+        if (m & (1u << i)) { r += " "; r += String(i); }
+    }
+    return r;
+}
+
+// Se ejecuta en la tarea de control, una vez por ciclo, antes del lazo.
+static void proteccionesUpdate(bool carga5On) {
+    const uint32_t m5 = (1u << CARGA5_ESCLAVA_A) | (1u << CARGA5_ESCLAVA_B);
+
+    // 1) Reset pedido desde la UI
+    uint32_t pedido = __atomic_exchange_n(&protPedidoReset, 0u, __ATOMIC_ACQ_REL);
+    uint32_t liberadas = 0;
+    if (pedido) {
+        uint32_t antes = protCargasBloqueadas;
+        for (int s = 0; s < NUMBER_OF_SENSORS; s++) {
+            if (!(pedido & (1u << s)) || !protEstado[s].disparado) continue;
+            protEstado[s].disparado = false;
+            protCiclos[s] = 0;
+            writeSerialComln(String("PROTECCION: reset de ") + String(protLimites[s].nombre));
+        }
+        uint32_t ahora = 0;
+        for (int s = 0; s < NUMBER_OF_SENSORS; s++) {
+            if (protEstado[s].disparado) ahora |= protEstado[s].cargas;
+        }
+        liberadas = antes & ~ahora;
+        protCargasBloqueadas = ahora;
+        // Las cargas liberadas arrancan apagadas (-1) y con el PID limpio
+        for (int i = 0; i < NUMBER_OF_ELECTRONIC_LOADS; i++) {
+            if (!(liberadas & (1u << i))) continue;
+            currentReference_mA[i] = -1.0f;
+            PID_ResetState(i);
+        }
+        if (carga5On && (liberadas & m5)) {
+            carga5.refTotal_mA = -1.0f;
+            carga5.ffPendiente = false;
+        }
+        if (liberadas) {
+            writeSerialComln(String("PROTECCION: cargas liberadas:") + protCargasStr(liberadas) +
+                             String(". Quedan apagadas (ref -1): vuelva a fijar la referencia"));
+            for (int i = 0; i < NUMBER_OF_ELECTRONIC_LOADS; i++) {
+                if ((liberadas & (1u << i)) && curveMode[i] == ON_t && !(carga5On && esCargaEsclava(i))) {
+                    writeSerialComln(String("PROTECCION AVISO: la carga ") + String(i) +
+                                     String(" sigue en modo curva y retoma la curva en curso"));
+                }
+            }
+            if (carga5On && (liberadas & m5) && carga5.curveMode == ON_t) {
+                writeSerialComln("PROTECCION AVISO: la carga 5 sigue en modo curva y retoma la curva en curso");
+            }
+        }
+    }
+
+    // 2) Evaluacion de limites con la ultima muestra calibrada de cada sensor
+    uint32_t nuevas = 0;
+    bool     disparoNuevo[NUMBER_OF_SENSORS] = {false};
+    for (int s = 0; s < NUMBER_OF_SENSORS; s++) {
+        float I_mA, V_V, P_mW;
+        if (!getLastMeasurement(s, &I_mA, &V_V, &P_mW)) continue;   // sin dato: conserva el contador
+
+        const ProtLimite_t& L = protLimites[s];
+        const float I_abs = fabsf(I_mA);          // sobrecorriente en cualquier sentido
+        const float P_W   = fabsf(P_mW) / 1000.0f;
+        uint8_t causa = 0;
+        if (V_V   > L.Vmax_V)  causa |= PROT_CAUSA_V;
+        if (I_abs > L.Imax_mA) causa |= PROT_CAUSA_I;
+        if (P_W   > L.Pmax_W)  causa |= PROT_CAUSA_P;
+
+        if (!causa) { protCiclos[s] = 0; continue; }
+        if (protCiclos[s] < 255) protCiclos[s]++;
+        if (protEstado[s].disparado || protCiclos[s] < PROT_CICLOS_DISPARO) continue;
+
+        uint32_t m = L.mascaraCargas;
+        if (carga5On && (m & m5)) m |= m5;       // carga 5: 2 y 3 se apagan juntas
+
+        protEstado[s].causa  = causa;
+        protEstado[s].V_V    = V_V;
+        protEstado[s].I_mA   = I_mA;
+        protEstado[s].P_W    = P_mW / 1000.0f;
+        protEstado[s].cargas = m;
+        protEstado[s].t_ms   = millis();
+        protEstado[s].disparado = true;
+        disparoNuevo[s] = true;
+        nuevas |= m;
+    }
+    if (!nuevas) return;
+
+    // 3) Accion inmediata: duty 0 en hardware ANTES de imprimir, referencia -1 y PID limpio
+    for (int i = 0; i < NUMBER_OF_ELECTRONIC_LOADS; i++) {
+        if (!(nuevas & (1u << i))) continue;
+        ledcWrite(pwmConfig[i].channel, 0);
+        pwmValue[i] = 0;
+        dutyAplicadoPct[i] = 0.0f;
+        currentReference_mA[i] = -1.0f;
+        PID_ResetState(i);
+    }
+    if (carga5On && (nuevas & m5)) {
+        carga5.refTotal_mA = -1.0f;
+        carga5.ffPendiente = false;
+    }
+    protCargasBloqueadas = protCargasBloqueadas | nuevas;
+
+    // 4) Mensaje de error
+    for (int s = 0; s < NUMBER_OF_SENSORS; s++) {
+        if (!disparoNuevo[s]) continue;
+        const ProtLimite_t& L = protLimites[s];
+        const ProtEstado_t& E = protEstado[s];
+        writeSerialComln("");
+        writeSerialComln(String("!!! ERROR: PROTECCION DISPARADA - ") + String(L.nombre) + String(" !!!"));
+        writeSerialComln(String("  MEDIDO : V=") + String(E.V_V, 2) + String(" V | I=") + String(E.I_mA / 1000.0f, 3) +
+                         String(" A | P=") + String(E.P_W, 2) + String(" W"));
+        writeSerialComln(String("  LIMITE : Vmax=") + String(L.Vmax_V, 1) + String(" V | Imax=") + String(L.Imax_mA / 1000.0f, 2) +
+                         String(" A | Pmax=") + String(L.Pmax_W, 1) + String(" W"));
+        writeSerialComln(String("  CAUSA  :") + protCausaStr(E.causa));
+        writeSerialComln(String("  ACCION : duty=0 en carga/s") + protCargasStr(E.cargas) +
+                         ((carga5On && (E.cargas & m5)) ? String(" (carga 5 activa: 2 y 3 juntas)") : String("")) +
+                         String(". Bloqueado hasta reset (Configuracion manual -> 6)"));
+        for (int i = 0; i < NUMBER_OF_SENSORS; i++) {
+            if (!(E.cargas & (1u << i))) continue;
+            if (isIdentificacionRunning(i))
+                writeSerialComln(String("  AVISO  : identificacion en curso en la carga ") + String(i) + String(": sus datos quedan invalidos"));
+            if (calibracionActiva(i))
+                writeSerialComln(String("  AVISO  : calibracion en curso en el sensor ") + String(i) + String(": abortela"));
+        }
+    }
+}
+
+bool proteccionSolicitarReset(int sensor) {
+    uint32_t m;
+    if (sensor == PROT_RESET_TODOS) {
+        m = (1u << NUMBER_OF_SENSORS) - 1u;
+    } else if (sensor >= 0 && sensor < NUMBER_OF_SENSORS) {
+        m = (1u << sensor);
+    } else {
+        return false;
+    }
+    __atomic_fetch_or(&protPedidoReset, m, __ATOMIC_ACQ_REL);
+    return true;
+}
+
+bool proteccionCargaBloqueada(int index) {
+    if (index == CARGA_VIRTUAL_PARALELO)
+        return (protCargasBloqueadas & ((1u << CARGA5_ESCLAVA_A) | (1u << CARGA5_ESCLAVA_B))) != 0;
+    if (index < 0 || index >= NUMBER_OF_ELECTRONIC_LOADS) return false;
+    return (protCargasBloqueadas & (1u << index)) != 0;
+}
+
+bool proteccionHayDisparos() {
+    return protCargasBloqueadas != 0;
+}
+
+// Se llama desde la UI: solo lectura (los valores pueden ser de un disparo en curso).
+void proteccionImprimirEstado() {
+    writeSerialComln("Estado de protecciones (limites fijos por firmware):");
+    for (int s = 0; s < NUMBER_OF_SENSORS; s++) {
+        const ProtLimite_t& L = protLimites[s];
+        String lin = String("  ") + String(s) + String(": ") + String(L.nombre) +
+                     String(" [") + String(L.Vmax_V, 0) + String(" V, ") + String(L.Imax_mA / 1000.0f, 1) +
+                     String(" A, ") + String(L.Pmax_W, 0) + String(" W] -> ");
+        if (protEstado[s].disparado) {
+            lin += String("DISPARADA (") + protCausaStr(protEstado[s].causa) + String(" ) V=") +
+                   String(protEstado[s].V_V, 2) + String(" V I=") + String(protEstado[s].I_mA / 1000.0f, 3) +
+                   String(" A P=") + String(protEstado[s].P_W, 2) + String(" W, cargas") + protCargasStr(protEstado[s].cargas);
+        } else {
+            lin += "OK";
+        }
+        writeSerialComln(lin);
+    }
+    uint32_t b = protCargasBloqueadas;
+    writeSerialComln(b ? String("  Cargas bloqueadas:") + protCargasStr(b) : String("  Ninguna carga bloqueada"));
 }

@@ -2,10 +2,28 @@
 
 #include "simuladorCurvas.h"
 #include "../../modulos/time/time.h"
+#include <modulos/carga_electronica/carga_electronica.h>  // CARGA_VIRTUAL_PARALELO, carga5BloqueaCanal
 curve_t** curveArray=NULL;
 int curveArraySize=0;
 
-#define TIME_UNIT_MS 1000UL
+// point_t.tiempo se guarda en centesimas de segundo (resolucion 10 ms).
+// La entrada (menu/app/identificacion) y la salida por serie siguen en segundos.
+#define TIME_UNIT_MS    10UL    // ms por unidad de point_t.tiempo
+#define TIME_UNITS_X_S  100     // unidades de point_t.tiempo por segundo
+#define CURVE_TU_ACTUAL 100     // valor guardado en NVS (<key>_tu); sin clave = formato viejo (segundos)
+
+// Formatea un tiempo (centesimas) en segundos: "5" si es entero, "5.25" si tiene fraccion.
+// Asi una curva sin fracciones se imprime igual que antes del cambio.
+static void fmtTiempo(char* out, size_t n, int t) {
+    if (t % TIME_UNITS_X_S == 0) snprintf(out, n, "%d", t / TIME_UNITS_X_S);
+    else                         snprintf(out, n, "%d.%02d", t / TIME_UNITS_X_S, abs(t % TIME_UNITS_X_S));
+}
+
+// Curvas guardadas con otra unidad (o sin clave _tu = segundos): escalar a centesimas en RAM
+static void migrarUnidadTiempo(point_t* pts, int n, uint8_t tu) {
+    if (pts == NULL || tu == 0 || tu == CURVE_TU_ACTUAL) return;
+    for (int j = 0; j < n; j++) pts[j].tiempo *= (TIME_UNITS_X_S / tu);
+}
 
 #define NUMERO_PASOS_XSEG 10//Cantidad de veces que se llamaa getcurvevalue por segundo t=200ms==>5 veces por segundo
 #define PERIODO_INTERRUPCION 0.1f // segundos (200ms)
@@ -17,7 +35,15 @@ char idGuardadosEnNVS[100]={};
 
 
 
-curve_t* pinToCurve[NUMBER_OF_SENSORS];
+// Slots de pin: canales fisicos 0..NUMBER_OF_SENSORS-1 + slot de la carga virtual 5.
+// Las posiciones entre NUMBER_OF_SENSORS y CARGA_VIRTUAL_PARALELO (si las hubiera) no se usan.
+#define CURVE_PIN_SLOTS (CARGA_VIRTUAL_PARALELO + 1)
+curve_t* pinToCurve[CURVE_PIN_SLOTS];
+
+// Pin valido para curvas: canal fisico con sensor o carga virtual 5.
+static inline bool pinCurvaValido(int pin) {
+    return (pin >= 0 && pin < NUMBER_OF_SENSORS) || pin == CARGA_VIRTUAL_PARALELO;
+}
 void calcular_incrementos(curve_t* curve);
 int getAvailableId(int id);
 void startCurve(curve_t* curve,int pin);
@@ -33,7 +59,7 @@ curve_t** newCurveArray(int size){
     for(int i=0;i<size;i++){
         newArray[i]=NULL;
     }
-    for(int i=0;i<NUMBER_OF_SENSORS;i++){
+    for(int i=0;i<CURVE_PIN_SLOTS;i++){
         pinToCurve[i]=NULL;
     }
     return newArray;
@@ -127,6 +153,8 @@ int createCurve(int id) {
     curve->point[0].type = STEP; // o LINEAR, pero definido
     curve->contador = 1;
     curve->currentIndex=0;  
+    curve->repeticiones = 1;
+    curve->repeticionActual = 0;
     curve->linear_parameters.index_pasos=0;
     curve->linear_parameters.numero_pasos=0;
     curve->linear_parameters.delta_v=0.0f;
@@ -192,7 +220,7 @@ float getCurveValue(int pin, bool* isNewStep) {
         writeSerialComln("Error: Array de curvas no inicializado");
         return -1;
     }
-    if (pin < 0 || pin >= NUMBER_OF_ELECTRONIC_LOADS) {
+    if (!pinCurvaValido(pin)) {
         writeSerialComln("Error: Curva no válida");
         return -1;
     }
@@ -203,10 +231,22 @@ float getCurveValue(int pin, bool* isNewStep) {
  
     const int last = curve->contador - 1;
  
-    // Ya se aplicó el último punto un ciclo -> finalizar (comportamiento original)
+    // Ya se aplicó el último punto un ciclo -> repetir o finalizar
     if (curve->currentIndex >= last) {
-        endCurve(curve, pin);
-        return 0.0f;
+        // Comparacion en uint32 para no desbordar repeticionActual + 1 (uint16_t)
+        if ((uint32_t)curve->repeticionActual + 1u < (uint32_t)curve->repeticiones) {
+            curve->repeticionActual++;
+            // Se corre el origen de tiempo un periodo exacto (tiempo del ultimo punto)
+            // en lugar de usar millis(), para no acumular deriva entre repeticiones.
+            // La resta millis() - timestamp en uint32 sigue siendo valida ante overflow.
+            uint32_t periodo = (uint32_t)curve->point[last].tiempo * TIME_UNIT_MS;
+            curve->timestamp = (uint32_t)curve->timestamp + periodo;
+            curve->currentIndex = 0;
+            if (isNewStep != NULL) *isNewStep = true;   // re-dispara feedforward al reiniciar
+        } else {
+            endCurve(curve, pin);
+            return 0.0f;
+        }
     }
  
     // Tiempo transcurrido en ms (uint32: seguro ante overflow de millis())
@@ -286,8 +326,23 @@ curve_t* addPoint(curve_t *curve, int tiempo, float value,aproximation_point_typ
     // Verifica que curve y curve->point no sean NULL
     if (!curve || !curve->point) return NULL;
 
+    // Punto en t = 0: reemplaza el valor del punto 0 implicito (0 mA) que crea
+    // createCurve(). Solo se admite como primer punto. Asi la curva arranca en el
+    // valor pedido desde el primer ciclo, y en cada repeticion vuelve a ese valor.
+    if (tiempo == 0) {
+        if (curve->contador != 1) {
+            writeSerialComln(String("Error: t = 0 solo se admite como primer punto"));
+            return NULL;
+        }
+        curve->point[0].value = value;
+        curve->point[0].type  = type;
+        return curve;
+    }
+
     // El tiempo debe ser mayor al último punto agregado
-    if (tiempo <= curve->point[curve->contador - 1].tiempo) {
+    // Ademas: tope para que tiempo * TIME_UNIT_MS no desborde uint32 (49,7 dias)
+    if (tiempo <= curve->point[curve->contador - 1].tiempo ||
+        (uint32_t)tiempo > (UINT32_MAX / TIME_UNIT_MS)) {
         writeSerialComln(String("Error: Tiempo invalido"));
         return NULL;
     }
@@ -314,7 +369,8 @@ curve_t* addPoint(curve_t *curve, int tiempo, float value,aproximation_point_typ
 }
 
 // NUEVA: Función encapsulada para agregar puntos por ID de curva
-int addPointToCurve(int curveId, int tiempo, float value,aproximation_point_type_t type) {
+// tiempo_s en segundos, admite decimales (resolucion 0,01 s)
+int addPointToCurve(int curveId, float tiempo_s, float value,aproximation_point_type_t type) {
     if(curveArray == NULL) {
         writeSerialComln(String("Error: Array de curvas no inicializado"));
         return -1;
@@ -331,13 +387,20 @@ int addPointToCurve(int curveId, int tiempo, float value,aproximation_point_type
         return -1;
     }
     curve_t *curve = curveArray[aux];
-    
+
+    // !(x >= 0) tambien descarta NaN. t = 0 redefine el valor inicial (ver addPoint)
+    if (!(tiempo_s >= 0.0f) || tiempo_s > (float)(UINT32_MAX / 1000UL)) {
+        writeSerialComln(String("Error: Tiempo invalido"));
+        return -1;
+    }
+    int tiempo = (int)lroundf(tiempo_s * (float)TIME_UNITS_X_S);   // segundos -> centesimas
+
     curve_t* result = addPoint(curve, tiempo, value,type);
     if (result == NULL) {
         return -1;
     }
     
-    writeSerialComln(String("Punto agregado a curva ") + String(curveId) + String(": [") + String(tiempo) + String(",") + String(value) + String("]"));
+    writeSerialComln(String("Punto agregado a curva ") + String(curveId) + String(": [") + String(tiempo_s, 2) + String(",") + String(value) + String("]"));
     return 0; // Éxito
 }
 
@@ -379,7 +442,9 @@ void sendCurves(){
             int maxPrint = min(curveArray[i]->contador, 20); // Máximo 20 puntos
             for(int j=0;j<maxPrint;j++){
                 char buffer[50];
-                sprintf(buffer, ",[%d,%d]", curveArray[i]->point[j].tiempo, curveArray[i]->point[j].value);
+                char ts[16];
+                fmtTiempo(ts, sizeof(ts), curveArray[i]->point[j].tiempo);
+                snprintf(buffer, sizeof(buffer), ",[%s,%.3f]", ts, curveArray[i]->point[j].value);
                 writeSerialCom(String(buffer));
             }
             writeSerialComln(""); // Nueva línea al final
@@ -402,7 +467,9 @@ void sendCurves(){
             int maxPrint = min(curveArray[i]->contador, 20); // Máximo 20 puntos
             for(int j=0;j<maxPrint;j++){
                 char buffer[50];
-                sprintf(buffer, "\t[%d,%d]", curveArray[i]->point[j].tiempo, curveArray[i]->point[j].value);
+                char ts[16];
+                fmtTiempo(ts, sizeof(ts), curveArray[i]->point[j].tiempo);
+                snprintf(buffer, sizeof(buffer), "\t[%s,%.3f]", ts, curveArray[i]->point[j].value);
                 writeSerialComln(String(buffer));
             }
             if(curveArray[i]->contador > 20) {
@@ -451,6 +518,12 @@ bool deleteCurve(int curveId) {
         return false;
     }
     
+    // Desasociar la curva de cualquier pin ANTES de liberarla: si no, pinToCurve
+    // queda apuntando a memoria liberada y getCurveValue() la sigue leyendo.
+    for (int i = 0; i < CURVE_PIN_SLOTS; i++) {
+        if (pinToCurve[i] == curve) pinToCurve[i] = NULL;
+    }
+
     // Liberar memoria de los puntos
     if (curve->point != NULL) {
         free(curve->point);
@@ -483,15 +556,25 @@ int getCurveCount() {
 }
 
 
-bool asociarCurvaAPin(int curveId, int pin){
+bool asociarCurvaAPin(int curveId, int pin, long repeticiones){
 
 
     if(curveId<0){
         writeSerialComln(String("ID de curva no válido"));
         return false;
     }
-    if(pin<0 || pin>=NUMBER_OF_SENSORS){
+    if(!pinCurvaValido(pin)){
         writeSerialComln(String("Pin no válido"));
+        return false;
+    }
+    if(repeticiones < CURVE_REPETICIONES_MIN || repeticiones > CURVE_REPETICIONES_MAX){
+        writeSerialComln(String("Repeticiones fuera de rango [") + String(CURVE_REPETICIONES_MIN) +
+                         String(",") + String(CURVE_REPETICIONES_MAX) + String("]"));
+        return false;
+    }
+    if(carga5BloqueaCanal(pin)) return false;
+    if(pin == CARGA_VIRTUAL_PARALELO && !carga5Activa()){
+        writeSerialComln(String("CARGA5: no esta activa. Activela antes de asociarle una curva"));
         return false;
     }
 
@@ -514,6 +597,7 @@ bool asociarCurvaAPin(int curveId, int pin){
     }
     //Si no tenia una curva asocida a ese pint la asocio
     pinToCurve[pin]=curve;
+    curve->repeticiones = (uint16_t)repeticiones;   // rango ya validado
     startCurve(pinToCurve[pin],pin);
 
     return true;
@@ -522,11 +606,12 @@ bool asociarCurvaAPin(int curveId, int pin){
 }
 void startCurve(curve_t* curve, int pin) {
     if (curve == NULL) return;
-    if (pin < 0 || pin >= NUMBER_OF_SENSORS) return;
+    if (!pinCurvaValido(pin)) return;
  
     curve->enabled      = true;
     curve->timestamp    = millis();     // <-- antes: getCurrentEpoch()
     curve->currentIndex = 0;
+    curve->repeticionActual = 0;
  
     const int SENSOR_ENTRADA = 4;
     writeSerialComlnCOMMAND(
@@ -539,6 +624,7 @@ void endCurve(curve_t* curve,int pin){
     curve->enabled = false;
     curve->timestamp = 0;
     curve->currentIndex = 0;
+    curve->repeticionActual = 0;
     writeSerialComlnCOMMAND("END_CURVE," + String((int)(curve->id)) + "," + String(pin));
 }
 
@@ -585,11 +671,13 @@ void saveCurveNVS(const char* key, int curveId){
     nvs_set_i32(handle, (String(key) + "_Vmin").c_str(), curve->Vmin);
     nvs_set_i32(handle, (String(key) + "_Pmax").c_str(), curve->Pmax);
     nvs_set_i32(handle, (String(key) + "_Pmin").c_str(), curve->Pmin);
-    nvs_set_i32(handle, (String(key) + "_contador").c_str(), curve->contador);
+    nvs_set_i32(handle, (String(key) + "_cont").c_str(), curve->contador);   // max 15 caracteres por clave NVS
+    nvs_erase_key(handle, (String(key) + "_contador").c_str());               // borra clave vieja si existia (error ignorado)
     nvs_set_i32(handle, (String(key) + "_size").c_str(), curve->size);
     nvs_set_i32(handle, (String(key) + "_pin").c_str(), curve->pin);
     nvs_set_u32(handle, (String(key) + "_timestamp").c_str(), curve->timestamp);
     nvs_set_u8(handle, (String(key) + "_enabled").c_str(), curve->enabled ? 1 : 0);
+    nvs_set_u8(handle, (String(key) + "_tu").c_str(), CURVE_TU_ACTUAL);   // unidad de point_t.tiempo
 
     if (curve->point && curve->contador > 0) {
         nvs_set_blob(handle,
@@ -691,7 +779,7 @@ bool deleteCurveNVS(const char* key) {
     // Lista de sufijos a borrar
     const char* suffixes[] = {
         "_id","_Imax","_Imin","_Vmax","_Vmin","_Pmax","_Pmin",
-        "_contador","_size","_pin","_timestamp","_enabled","_points"
+        "_cont","_contador","_size","_pin","_timestamp","_enabled","_points","_tu"
     };
 
     for (size_t i = 0; i < sizeof(suffixes)/sizeof(suffixes[0]); ++i) {
@@ -733,6 +821,7 @@ void printCurve(curve_t* c) {
     writeSerialComln(String("Estado: ") + String(c->enabled ? "Habilitada" : "Deshabilitada"));
     writeSerialComln(String("Timestamp: ") + String(c->timestamp));
     writeSerialComln(String("Cantidad de puntos: ") + String(c->contador));
+    writeSerialComln(String("Repeticion: ") + String((unsigned)c->repeticionActual + 1u) + String("/") + String((unsigned)c->repeticiones));
     writeSerialComln("Puntos: [Tiempo, Valor, Tipo]");
 
     int lastIndex = c->contador - 1;
@@ -752,7 +841,9 @@ void printCurve(curve_t* c) {
 
         if (j == 0 || j == lastIndex || (t != 0 || v != 0)) {
             char buffer[60];
-            sprintf(buffer, "[%d,%.2f,%c]", t, v, typeChar);
+            char ts[16];
+            fmtTiempo(ts, sizeof(ts), t);
+            snprintf(buffer, sizeof(buffer), "[%s,%.2f,%c]", ts, v, typeChar);
 
             if (!first) {
                 writeSerialCom(",");
@@ -792,7 +883,8 @@ bool printCurveFromNvs(const char* key) {
     nvs_get_i32(handle, (String(key) + "_Vmin").c_str(), &tmp); tempCurve.Vmin = (float)tmp;
     nvs_get_i32(handle, (String(key) + "_Pmax").c_str(), &tmp); tempCurve.Pmax = (float)tmp;
     nvs_get_i32(handle, (String(key) + "_Pmin").c_str(), &tmp); tempCurve.Pmin = (float)tmp;
-    nvs_get_i32(handle, (String(key) + "_contador").c_str(), &tempCurve.contador);
+    if (nvs_get_i32(handle, (String(key) + "_cont").c_str(), &tempCurve.contador) != ESP_OK)
+        nvs_get_i32(handle, (String(key) + "_contador").c_str(), &tempCurve.contador);   // formato viejo
     nvs_get_i32(handle, (String(key) + "_size").c_str(), &tempCurve.size);
     nvs_get_i32(handle, (String(key) + "_pin").c_str(), &tempCurve.pin);
     nvs_get_u32(handle, (String(key) + "_timestamp").c_str(), &tempCurve.timestamp);
@@ -811,6 +903,10 @@ bool printCurveFromNvs(const char* key) {
             if (err != ESP_OK) {
                 free(tempCurve.point);
                 tempCurve.point = NULL;
+            } else {
+                uint8_t tu = 0;
+                if (nvs_get_u8(handle, (String(key) + "_tu").c_str(), &tu) != ESP_OK) tu = 1;
+                migrarUnidadTiempo(tempCurve.point, tempCurve.size, tu);
             }
         }
     } else {
@@ -830,7 +926,9 @@ bool printCurveFromNvs(const char* key) {
 
     if (tempCurve.point != NULL) {
         for (int i = 0; i < tempCurve.size; i++) {
-            writeSerialComln("[" + String(tempCurve.point[i].tiempo) + "," +
+            char ts[16];
+            fmtTiempo(ts, sizeof(ts), tempCurve.point[i].tiempo);
+            writeSerialComln("[" + String(ts) + "," +
                              String(tempCurve.point[i].value, 2) + "," +
                              String(tempCurve.point[i].type) + "]");
         }
@@ -844,9 +942,11 @@ bool printCurveFromNvs(const char* key) {
 
 void printPinToCurve(){
     writeSerialComln("Pines y curvas asociadas:");
-    for(int i=0;i<NUMBER_OF_SENSORS;i++){
+    for(int i=0;i<CURVE_PIN_SLOTS;i++){
+        if(!pinCurvaValido(i)) continue;
         if(pinToCurve[i]!=NULL){
-            writeSerialComln(String("Pin ") + String(i) + String(" -> Curva asociada ") + String(pinToCurve[i]->id)+String(pinToCurve[i]->enabled?" (Habilitada)":" (Deshabilitada) "));
+            writeSerialComln(String("Pin ") + String(i) + String(" -> Curva asociada ") + String(pinToCurve[i]->id)+String(pinToCurve[i]->enabled?" (Habilitada)":" (Deshabilitada) ")
+                             + String(" rep ") + String((unsigned)pinToCurve[i]->repeticionActual + 1u) + String("/") + String((unsigned)pinToCurve[i]->repeticiones));
         }else{
             writeSerialComln(String("Pin ") + String(i) + String(" -> -"));
         }
@@ -1030,7 +1130,8 @@ curve_t* loadCurveFromNVS(const char* key)
     nvs_get_i32(handle, (String(key) + "_Vmin").c_str(), &tmpF); curve->Vmin = (float)tmpF;
     nvs_get_i32(handle, (String(key) + "_Pmax").c_str(), &tmpF); curve->Pmax = (float)tmpF;
     nvs_get_i32(handle, (String(key) + "_Pmin").c_str(), &tmpF); curve->Pmin = (float)tmpF;
-    nvs_get_i32(handle, (String(key) + "_contador").c_str(), &curve->contador);
+    if (nvs_get_i32(handle, (String(key) + "_cont").c_str(), &curve->contador) != ESP_OK)
+        nvs_get_i32(handle, (String(key) + "_contador").c_str(), &curve->contador);   // formato viejo
     nvs_get_i32(handle, (String(key) + "_pin").c_str(), &curve->pin);
     nvs_get_u32(handle, (String(key) + "_timestamp").c_str(), &curve->timestamp);
     
@@ -1075,6 +1176,11 @@ curve_t* loadCurveFromNVS(const char* key)
         }
         
         curve->size = curve->contador;
+
+        // Migracion: sin clave _tu la curva fue guardada en segundos
+        uint8_t tu = 0;
+        if (nvs_get_u8(handle, (String(key) + "_tu").c_str(), &tu) != ESP_OK) tu = 1;
+        migrarUnidadTiempo(curve->point, curve->contador, tu);
     } else {
         curve->point = NULL;
     }
@@ -1106,37 +1212,37 @@ int getPosWithId(int curveId){
 // ============================================================
 
 float getImax(int pin) {
-    if (pin < 0 || pin >= NUMBER_OF_SENSORS) return -1.0f;
+    if (!pinCurvaValido(pin)) return -1.0f;
     curve_t* curve = pinToCurve[pin];
     if (curve == NULL) return -1.0f;
     return curve->Imax;
 }
 float getImin(int pin) {
-    if (pin < 0 || pin >= NUMBER_OF_SENSORS) return -1.0f;
+    if (!pinCurvaValido(pin)) return -1.0f;
     curve_t* curve = pinToCurve[pin];
     if (curve == NULL) return -1.0f;
     return curve->Imin;
 }
 float getVmax(int pin) {
-    if (pin < 0 || pin >= NUMBER_OF_SENSORS) return -1.0f;
+    if (!pinCurvaValido(pin)) return -1.0f;
     curve_t* curve = pinToCurve[pin];
     if (curve == NULL) return -1.0f;
     return curve->Vmax;
 }
 float getVmin(int pin) {
-    if (pin < 0 || pin >= NUMBER_OF_SENSORS) return -1.0f;
+    if (!pinCurvaValido(pin)) return -1.0f;
     curve_t* curve = pinToCurve[pin];
     if (curve == NULL) return -1.0f;
     return curve->Vmin;
 }
 float getPmax(int pin) {
-    if (pin < 0 || pin >= NUMBER_OF_SENSORS) return -1.0f;
+    if (!pinCurvaValido(pin)) return -1.0f;
     curve_t* curve = pinToCurve[pin];
     if (curve == NULL) return -1.0f;
     return curve->Pmax;
 }
 float getPmin(int pin) {
-    if (pin < 0 || pin >= NUMBER_OF_SENSORS) return -1.0f;
+    if (!pinCurvaValido(pin)) return -1.0f;
     curve_t* curve = pinToCurve[pin];
     if (curve == NULL) return -1.0f;
     return curve->Pmin;
@@ -1146,7 +1252,7 @@ float getPmin(int pin) {
 // VERIFICACIÓN DE LÍMITES
 // ============================================================
 bool checkLimits(int pin, float I, float V, float P) {
-    if (pin < 0 || pin >= NUMBER_OF_SENSORS) return false;
+    if (!pinCurvaValido(pin)) return false;
 
     //writeSerialComln(String("Pin ") + String(pin) + String("  I=") + String(I,2) + String("A, V=") + String(V,2) + String("V, P=") + String(P,2) + String("W"));
     curve_t* curve = pinToCurve[pin];
@@ -1275,5 +1381,15 @@ void printAllLimits() {
         if(curveArray[i] != NULL) {
             printLimits(curveArray[i]->id);
         }
+    }
+}
+
+
+// Termina y desasocia la curva del pin (usado al desactivar la carga virtual 5).
+void desasociarCurvaDePin(int pin) {
+    if (!pinCurvaValido(pin)) return;
+    if (pinToCurve[pin] != NULL) {
+        endCurve(pinToCurve[pin], pin);
+        pinToCurve[pin] = NULL;
     }
 }

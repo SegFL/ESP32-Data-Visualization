@@ -1,5 +1,7 @@
 #include <string>
 #include <ctype.h>
+#include <errno.h>
+#include <stdlib.h>
 
 
 #include "userInterface.h"
@@ -60,7 +62,7 @@ bool loadConfiguration();
 bool procesarComandoApp(String cmd);
 void printSensor(ADCData data);
 void  cleanBufferApp();
-bool parseStringToPoint(String str, int* curve, int* tiempo, float* value, aproximation_point_type_t *type);
+bool parseStringToPoint(String str, int* curve, float* tiempo, float* value, aproximation_point_type_t *type); // tiempo en segundos, admite decimales
 
 static void onEnterNode(MenuNode* n);
 static void onUpdateNode(MenuNode* n);
@@ -72,6 +74,8 @@ void printSavedCurves();
 void printSensorInfo();
 void refrescarMenuActual();
 static float filterCurrentS4(float newSample);
+static bool  parametroManualEsDuty(int index);
+static String descripcionParametroManual(int index);
 // --- Transferencia de curvas por chunks (CURVE / CURVEC) ---
 
 // Callback del timer de timeout (10s sin recibir el siguiente chunk)
@@ -99,6 +103,34 @@ bool procesarChunkInicial(String cmd);
 // Valida checksum/id/formato, agrega los puntos restantes
 // y resetea el timer de timeout
 bool procesarChunkContinuacion(String cmd);
+
+// Parsea hasta maxArgs enteros separados por coma ("a,b,c") en out[].
+// Usa strtol con control de errno para detectar overflow (sscanf("%d") tiene
+// comportamiento indefinido si el numero no entra en int). Rechaza campos vacios,
+// caracteres no numericos y argumentos de mas. Los valores de out[] que no se
+// reciben quedan sin modificar (sirve para valores por defecto).
+// Retorna la cantidad de enteros leidos, o -1 ante error de formato/rango.
+static int parsearEnterosCSV(const char* str, long* out, int maxArgs)
+{
+    if (str == NULL || out == NULL || maxArgs <= 0) return -1;
+    const char* p = str;
+    int n = 0;
+    while (true) {
+        while (*p == ' ') p++;
+        if (n >= maxArgs) return -1;                 // argumentos de mas
+        char* end = NULL;
+        errno = 0;
+        long v = strtol(p, &end, 10);
+        if (end == p) return -1;                     // campo vacio o no numerico
+        if (errno == ERANGE) return -1;              // overflow de long
+        out[n++] = v;
+        p = end;
+        while (*p == ' ') p++;
+        if (*p == '\0' || *p == '\r' || *p == '\n') return n;
+        if (*p != ',') return -1;                    // caracter inesperado
+        p++;
+    }
+}
 
 void userInterfaceInit(){
     serialComInit();
@@ -172,7 +204,8 @@ void userInterfaceUpdate() {
         if (charReceived == GO_BACK || charReceived == '<') {
             charReceived = GO_BACK;
             menuUpdate(charReceived, &menu);
-            clearScreen();
+            if (lastMenuId != menu->id) clearScreenAndHistory();  // menu distinto
+            else clearScreen();                                    // mismo menu (ESC en raiz)
             printNode(menu);
             onEnterNode(menu);
             lastMenuId = menu->id;
@@ -206,7 +239,7 @@ void userInterfaceUpdate() {
         if (!aceptandoDatos) {
             menuUpdate(charReceived, &menu);
             if (lastMenuId != menu->id) {
-                clearScreen();
+                clearScreenAndHistory();  // menu distinto: borra tambien el historial
                 printNode(menu);
                 onEnterNode(menu);
                 lastMenuId = menu->id;
@@ -279,6 +312,7 @@ static bool procesarEntradaTension(const String& data, bool relativa) {
             writeSerialComln("Formato invalido. Use: v,<sensor>,<puntos>,<seg_por_punto> (ej: v,4,6,10)");
             return true;
         }
+        if (carga5BloqueaCanal(s)) return true;
         bool ok = relativa ? calibracionTensionRelativaInit(s, p, seg)
                            : calibracionTensionAbsolutaInit(s, p, seg);
         if (!ok) writeSerialComln("Error al iniciar la calibracion de tension. Revisa sensor, puntos y seg/punto (1-60)");
@@ -339,8 +373,14 @@ void procesarDatos(String data) {
         if (sscanf(data.c_str(), "%d,%f", &index, &current) == 2) {
 
             // Validaciones
-            if (index < 0 || index >= NUMBER_OF_ELECTRONIC_LOADS-1) {
+            if (index != CARGA_VIRTUAL_PARALELO &&
+                (index < 0 || index >= NUMBER_OF_ELECTRONIC_LOADS-1)) {
                 writeSerialComln("Indice de carga invalido");
+                return;
+            }
+            if (carga5BloqueaCanal(index)) return;
+            if (index == CARGA_VIRTUAL_PARALELO && !carga5Activa()) {
+                writeSerialComln("CARGA5: no esta activa. Activela desde Configuracion manual -> 5");
                 return;
             }
 
@@ -352,9 +392,18 @@ void procesarDatos(String data) {
                 return;
             }
 
-            if (current < -1.0f || (current > -1.0f && current > 6000.0f)) {
-                writeSerialComln("Corriente invalida (-1 o 0..6000 mA)");
-                return;
+            const bool esDuty = parametroManualEsDuty(index);
+            if (esDuty) {
+                if (current < -1.0f || (current > -1.0f && current < 0.0f) || current > 100.0f) {
+                    writeSerialComln("Duty invalido (-1 o 0..100 %). PID OFF: el valor es duty directo en %");
+                    return;
+                }
+            } else {
+                float imax_mA = (index == CARGA_VIRTUAL_PARALELO) ? carga5GetMaxRef_mA() : 6000.0f;
+                if (current < -1.0f || (current > -1.0f && current > imax_mA)) {
+                    writeSerialComln(String("Corriente invalida (-1 o 0..") + String(imax_mA, 0) + String(" mA)"));
+                    return;
+                }
             }
 
             // OK
@@ -362,13 +411,24 @@ void procesarDatos(String data) {
                 refrescarMenuActual();
 
                 getCurrentReference_mA(index); // Para imprimir el valor actualizado en consola
-                writeSerialComln(
-                    String("Corriente de referencia cambiada: Curva ")
-                    + String(index)
-                    + String(" -> ")
-                    + String(current)
-                    + String(" mA")
-                );
+                if (current < 0.0f) {
+                    writeSerialComln(String("Carga ") + String(index) + String(" -> APAGADA (-1)"));
+                } else if (esDuty) {
+                    float maxDC = PWMGetMaxDC(index);
+                    writeSerialComln(
+                        String("PID OFF - Duty directo cambiado: Carga ") + String(index) +
+                        String(" -> ") + String(current, 2) + String(" %")
+                    );
+                    if (current > maxDC) {
+                        writeSerialComln(String("Aviso: se recorta al duty maximo efectivo de ") +
+                                         String(maxDC, 2) + String(" %"));
+                    }
+                } else {
+                    writeSerialComln(
+                        String("Referencia cambiada: ") + descripcionParametroManual(index) +
+                        String(" -> ") + String(current)
+                    );
+                }
             } else {
                 writeSerialComln("Error al cambiar la corriente de referencia");
             }
@@ -376,7 +436,7 @@ void procesarDatos(String data) {
 
         } else {
             writeSerialComln(
-                "Formato invalido. Use: <indice>,<corriente_mA>  (ej: 0,500)"
+                "Formato invalido. Use: <indice>,<valor>  (duty % si PID OFF, mA si PID ON)"
             );
         }
     }
@@ -391,6 +451,7 @@ void procesarDatos(String data) {
             writeSerialComln("Error: formato invalido. Use index,frecuencia");
             return;
         }
+        if (carga5BloqueaCanal(index)) return;
         // Validar frecuencia
         if (frequency <= 0) {
             writeSerialComln("Error: la frecuencia debe ser mayor que 0");
@@ -421,6 +482,7 @@ void procesarDatos(String data) {
             writeSerialComln("Error: formato invalido. Use index,duty (ej: 0,75.5)");
             return;
         }
+        if (carga5BloqueaCanal(index)) return;
 
         // Validar duty
         if (duty < 0.0f || duty > 100.0f) {
@@ -510,13 +572,14 @@ if(menu->id == 19) {
 }
 
     if(menu->id ==20){
-        int curve, tiempo;
+        int curve;
+        float tiempo;   // segundos, admite decimales
         float value;
         aproximation_point_type_t type=STEP; //Por defecto es STEP
         if (parseStringToPoint(data.c_str(), &curve, &tiempo, &value,&type)) {
             if (addPointToCurve(curve, tiempo, value,type) == 0) {
                 refrescarMenuActual();
-                writeSerialComln(String("Punto agregado a la curva ") + String(curve) + String(": [Tiempo: ") + String(tiempo) + String(", Valor: ") + String(value) + String(", Tipo: ") + (type == LINEAR ? "LINEAR" : (type == STEP ? "STEP" : "S_CURVE")) + String("]"));
+                writeSerialComln(String("Punto agregado a la curva ") + String(curve) + String(": [Tiempo: ") + String(tiempo, 2) + String(", Valor: ") + String(value) + String(", Tipo: ") + (type == LINEAR ? "LINEAR" : (type == STEP ? "STEP" : "S_CURVE")) + String("]"));
             }
         } else {
             writeSerialComln(String("Formato inválido. Use [curve,tiempo,value]"));
@@ -533,15 +596,23 @@ if(menu->id == 19) {
 
     if(menu->id == 16){
 
-        int curveId = -1;
-        int pin = -1;
-
-        if (sscanf(data.c_str(), "%d,%d", &curveId, &pin) == 2){
-            if(asociarCurvaAPin(curveId,pin)==true){
-                writeSerialComln(String("Curva ") + String(curveId) + String(" asociada al pin: ") + String(pin));
-            }else{
-                writeSerialComln(String("No se pudo ascociar la curva ") + String(curveId) + String(" al pin: ") + String(pin));
-            }
+        // Formato: ID,pin[,repeticiones]  (sin tercer argumento -> 1 repeticion)
+        long args[3] = {-1, -1, 1};
+        int n = parsearEnterosCSV(data.c_str(), args, 3);
+        if (n < 2) {
+            writeSerialComln("Error: formato esperado ID,pin[,repeticiones] (enteros)");
+            return;
+        }
+        long curveId = args[0], pin = args[1], repeticiones = args[2];
+        if (curveId < 0 || curveId > 255 || pin < 0 || pin > 255) {
+            writeSerialComln("Error: ID o pin fuera de rango");
+            return;
+        }
+        if(asociarCurvaAPin((int)curveId,(int)pin,repeticiones)==true){
+            writeSerialComln(String("Curva ") + String(curveId) + String(" asociada al pin: ") + String(pin) +
+                             String(" (") + String(repeticiones) + String(" repeticion/es)"));
+        }else{
+            writeSerialComln(String("No se pudo ascociar la curva ") + String(curveId) + String(" al pin: ") + String(pin));
         }
         
 
@@ -551,6 +622,11 @@ if(menu->id == 19) {
         int index = -1;
         if (sscanf(data.c_str(), "%d", &index) != 1) {
             writeSerialComln("Error: debe ingresar un numero de curva");
+            return;
+        }
+        if (carga5BloqueaCanal(index)) return;
+        if (index == CARGA_VIRTUAL_PARALELO && !carga5Activa()) {
+            writeSerialComln("CARGA5: no esta activa. Activela desde Configuracion manual -> 5");
             return;
         }
         // Toggle
@@ -599,6 +675,7 @@ if(menu->id == 19) {
             writeSerialComln("Error: formato invalido. Use index,PID o index,NONE");
             return;
         }
+        if (carga5BloqueaCanal(index)) return;
         // Interpretar modo
         if (strcasecmp(modeStr, "PID") == 0) {
             if(setControlMode(PID,index)==false){
@@ -607,6 +684,7 @@ if(menu->id == 19) {
             }
             refrescarMenuActual();
             writeSerialComln(String("Curva ") + index + " -> Modo de control PID");
+            writeSerialComln(descripcionParametroManual(index));
         }
         else if (strcasecmp(modeStr, "NONE") == 0) {
             if(setControlMode(NONE,index)==false){
@@ -615,6 +693,7 @@ if(menu->id == 19) {
             }
             refrescarMenuActual();
             writeSerialComln(String("Curva ") + index + " -> Modo de control NONE");
+            writeSerialComln(descripcionParametroManual(index));
         }else {
             writeSerialComln("Error: modo invalido ( < index > , < PID / NONE> )");
         }
@@ -644,6 +723,7 @@ if(menu->id == 19) {
 
         // Verificar que data sea un número entero > 0
         if (sscanf(data.c_str(), "%d", &index) == 1 && index > 0) {
+            if (carga5BloqueaCanal(index)) return;
 
             if(resetPID(index)!=true){
                 writeSerialComln(
@@ -667,6 +747,7 @@ if(menu->id == 19) {
         int index = -1;
         float kp, ki, kd;
         if (parseStringToFloats(data,&index, &kp, &ki, &kd)) {
+            if (carga5BloqueaCanal(index)) return;
             if(index < 0){
                 writeSerialComln("Index inválido. Debe ser mayor o igual a 0.");
                 return;
@@ -703,6 +784,7 @@ if(menu->id == 19) {
             writeSerialComln("Error: formato invalido. Use <index>,<0/1>");
             return;
         }
+        if (carga5BloqueaCanal(index)) return;
 
         if (value != 0 && value != 1) {
             writeSerialComln("Error: valor invalido. Use 0 (deshabilitar) o 1 (habilitar)");
@@ -722,12 +804,14 @@ if(menu->id == 19) {
             String(": Feedforward ") +
             (enabled ? "HABILITADO" : "DESHABILITADO")
         );
+        writeSerialComln(descripcionParametroManual(index));
     }
 
     if (menu->id == 35) {
         int index;
         char mode;
         if (sscanf(data.c_str(), "%d,%c", &index, &mode) == 2) {
+            if (carga5BloqueaCanal(index)) return;
             mode = tolower(mode);
             if(setPIDMode(index, mode)) {
                 refrescarMenuActual();
@@ -757,6 +841,7 @@ if(menu->id == 19) {
             writeSerialComln("Error: formato esperado: <pin>,<numPuntos>,<tiempo_por_punto_s>");
             return;
         }
+        if (carga5BloqueaCanal(pin)) return;
         if (identificacionInit(pin, numPuntos, tiempo)) {
             writeSerialComln(String("Identificacion iniciada en canal ") + String(pin));
         } else {
@@ -773,6 +858,7 @@ if(menu->id == 19) {
             writeSerialComln(String("Error: pin invalido. Use 0-") + String(NUMBER_OF_SENSORS - 1));
             return;
         }
+        if (carga5BloqueaCanal(pin)) return;
         if(borrarIdentificacionNVS(pin)){
             writeSerialComln(String("Identificacion del canal ") + String(pin) + String(" borrada correctamente"));
         }else{
@@ -800,6 +886,7 @@ if(menu->id == 19) {
             if (procesarEntradaTension(data, false)) return;
             int sensor, numPuntos, segundosPorPunto;
             if (sscanf(data.c_str(), "%d,%d,%d", &sensor, &numPuntos, &segundosPorPunto) == 3) {
+                if (carga5BloqueaCanal(sensor)) return;
                 if (!calibracionAbsolutaInit(sensor, numPuntos, segundosPorPunto)) {
                 
                     writeSerialComln(String("Error al iniciar calibracion. Verifica: sensor(0-") +
@@ -819,9 +906,10 @@ if(menu->id == 19) {
         if (procesarEntradaTension(data, true)) return;
         int sensorRef, numPuntos, segundosPorPunto;
         if (sscanf(data.c_str(), "%d,%d,%d", &sensorRef, &numPuntos, &segundosPorPunto) == 3) {
+            if (carga5BloqueaCanal(sensorRef)) return;
             if (!calibracionRelativaInit(sensorRef, numPuntos, segundosPorPunto)) {
                 writeSerialComln(String("Error al iniciar calibracion relativa. Verifica:"));
-                writeSerialComln(String("  sensor (INA219: 0-3; el 4 es la referencia)"));
+                writeSerialComln(String("  sensor = INA219 de referencia (0-3); se corrige el 4"));
                 writeSerialComln(String("  puntos(2-")       + String(CALIB_MAX_POINTS)       + String(")"));
                 writeSerialComln(String("  seg/punto(1-60)"));
             } else {
@@ -829,7 +917,7 @@ if(menu->id == 19) {
             }
         } else {
             writeSerialComln("Formato invalido. Use: <sensor>,<puntos>,<seg_por_punto>");
-            writeSerialComln("Ejemplo: 1,6,10  (INA219 1 vs sensor 4, 6 puntos, 10seg c/u)");
+            writeSerialComln("Ejemplo: 1,6,10  (sensor 4 vs ref INA219 1, 6 puntos, 10seg c/u)");
         }
     }
 if (menu->id == 43) {
@@ -841,6 +929,7 @@ if (menu->id == 43) {
             writeSerialComln(String("Sensor invalido. Use 0-") + String(NUMBER_OF_SENSORS - 1));
             return;
         }
+        if (carga5BloqueaCanal(sensor)) return;
         if (strcmp(tipoStr, "a") == 0) {
             bool nuevo = !getAbsoluteCalibFlag(sensor);
             setAbsoluteCalibFlag(sensor, nuevo);
@@ -848,8 +937,8 @@ if (menu->id == 43) {
             writeSerialComln(String("Calibracion absoluta sensor ") + String(sensor) +
                             String(nuevo ? ": ACTIVADA" : ": DESACTIVADA"));
         } else if (strcmp(tipoStr, "r") == 0) {
-            if (sensor == NUMBER_OF_SENSORS - 1) {
-                writeSerialComln("El sensor 4 es la referencia: no tiene relativa (use 0-3)");
+            if (sensor != NUMBER_OF_SENSORS - 1) {
+                writeSerialComln("Los INA219 (0-3) son la referencia: la relativa solo existe en el sensor 4 (use 4,r)");
                 return;
             }
             bool nuevo = !getRelativeCalibFlag(sensor);
@@ -859,7 +948,7 @@ if (menu->id == 43) {
             }
             if (!persistirFlagRelativa(sensor)) writeSerialComln("Flag NO persistido (error NVS)");
             writeSerialComln(String("Relativa de corriente sensor ") + String(sensor) +
-                            String(nuevo ? " (vs sensor 4): ACTIVADA" : ": DESACTIVADA"));
+                            String(nuevo ? ": ACTIVADA" : ": DESACTIVADA"));
             refrescarMenuActual();
         } else if (strcmp(tipoStr, "va") == 0) {
             bool nuevo = !getAbsoluteTensionFlag(sensor);
@@ -868,8 +957,8 @@ if (menu->id == 43) {
             writeSerialComln(String("Tension absoluta sensor ") + String(sensor) +
                             String(nuevo ? ": ACTIVADA" : ": DESACTIVADA"));
         } else if (strcmp(tipoStr, "vr") == 0) {
-            if (sensor == NUMBER_OF_SENSORS - 1) {
-                writeSerialComln("El sensor 4 es la referencia: no tiene relativa (use 0-3)");
+            if (sensor != NUMBER_OF_SENSORS - 1) {
+                writeSerialComln("Los INA219 (0-3) son la referencia: la relativa solo existe en el sensor 4 (use 4,vr)");
                 return;
             }
             bool nuevo = !getRelativeTensionFlag(sensor);
@@ -879,12 +968,12 @@ if (menu->id == 43) {
             }
             if (!persistirFlagTensionRelativa(sensor)) writeSerialComln("Flag NO persistido (error NVS)");
             writeSerialComln(String("Relativa de tension sensor ") + String(sensor) +
-                            String(nuevo ? " (vs sensor 4): ACTIVADA" : ": DESACTIVADA"));
+                            String(nuevo ? ": ACTIVADA" : ": DESACTIVADA"));
         } else {
             writeSerialComln("Tipo invalido. Use a, r (corriente) o va, vr (tension)");
         }
     } else {
-        writeSerialComln("Formato invalido. Use: <sensor>,<tipo> (ej: 3,r | 4,a | 4,va | 2,vr)");
+        writeSerialComln("Formato invalido. Use: <sensor>,<tipo> (ej: 0,a | 4,a | 4,r | 4,va | 4,vr)");
     }
 }
 
@@ -895,7 +984,11 @@ if(menu->id==44){
             writeSerialComln("Error: formato invalido. Use <index>,<0/1>");
             return;
         }
-    
+        if (index < 0 || index >= NUMBER_OF_SENSORS) {
+            writeSerialComln(String("Sensor invalido. Use 0-") + String(NUMBER_OF_SENSORS - 1));
+            return;
+        }
+        if (carga5BloqueaCanal(index)) return;
 
 
         setSensorState((uint8_t)index, state != 0);
@@ -908,6 +1001,37 @@ if(menu->id==44){
         );
         
 }
+
+    if (menu->id == 47) {
+        // Reset de protecciones: <sensor 0..N-1> o -1 (todas). Se aplica en la tarea de control.
+        int sensor = -2;
+        if (sscanf(data.c_str(), "%d", &sensor) != 1 ||
+            !(sensor == PROT_RESET_TODOS || (sensor >= 0 && sensor < NUMBER_OF_SENSORS))) {
+            writeSerialComln(String("Formato invalido. Use 0-") + String(NUMBER_OF_SENSORS - 1) + String(" o -1 (todas)"));
+            return;
+        }
+        if (!proteccionHayDisparos()) {
+            writeSerialComln("PROTECCION: no hay protecciones disparadas");
+            return;
+        }
+        if (proteccionSolicitarReset(sensor)) {
+            writeSerialComln("PROTECCION: reset solicitado (se aplica en el proximo ciclo de control)");
+        }
+    }
+
+    if (menu->id == 46) {
+        // Carga virtual 5: 1 = activar paralelo 2+3, 0 = desactivar
+        int value = -1;
+        if (sscanf(data.c_str(), "%d", &value) != 1 || (value != 0 && value != 1)) {
+            writeSerialComln("Formato invalido. Use 1 (activar) o 0 (desactivar)");
+            return;
+        }
+        bool ok = (value == 1) ? carga5SolicitarActivacion() : carga5SolicitarDesactivacion();
+        if (ok) {
+            writeSerialComln(value == 1 ? "CARGA5: activacion solicitada (se aplica en el proximo ciclo de control)"
+                                        : "CARGA5: desactivacion solicitada (se aplica en el proximo ciclo de control)");
+        }
+    }
 
     
 
@@ -971,6 +1095,37 @@ void printSensorInfo(){
 }
 // ── Filtro de media móvil SOLO para mostrar la corriente del sensor 4 ─────
 #define CURRENT_FILTER_SIZE 100
+// ─── Interpretacion del parametro manual (menu 8) segun el modo de control ───
+// PID OFF (NONE) + feedforward OFF  -> el valor es duty directo en % (2,3 -> 3%)
+// PID OFF (NONE) + feedforward ON   -> el valor es corriente (mA), duty por LUT (lazo abierto)
+// PID ON                            -> el valor es la referencia del PID (mA / V / mW segun modo)
+static bool parametroManualEsDuty(int index) {
+    if (index == CARGA_VIRTUAL_PARALELO) return false;   // carga 5 siempre por PID de corriente
+    if (index < 0 || index >= NUMBER_OF_ELECTRONIC_LOADS) return false;
+    if (getModoFuncionamiento(index) != NONE) return false;
+    bool ff = false;
+    getFeedforwardEnabled(&ff, index);
+    return !ff;
+}
+
+static String descripcionParametroManual(int index) {
+    String pre = String("Carga ") + String(index) + String(": ");
+    if (index == CARGA_VIRTUAL_PARALELO)
+        return pre + "PID ON  -> el valor ingresado es la REFERENCIA DE CORRIENTE total (mA)";
+    if (index < 0 || index >= NUMBER_OF_ELECTRONIC_LOADS) return pre + "indice invalido";
+    if (getModoFuncionamiento(index) == NONE) {
+        bool ff = false;
+        getFeedforwardEnabled(&ff, index);
+        if (!ff) return pre + "PID OFF -> el valor ingresado es el DUTY DIRECTO (%)  (ej: " + String(index) + ",3 = 3%)";
+        return pre + "PID OFF + FF -> el valor ingresado es CORRIENTE (mA), duty por tabla FF (lazo abierto)";
+    }
+    switch (getPIDMode(index)) {
+        case 'v': return pre + "PID ON  -> el valor ingresado es la REFERENCIA DE TENSION (V)";
+        case 'p': return pre + "PID ON  -> el valor ingresado es la REFERENCIA DE POTENCIA (mW)";
+        default:  return pre + "PID ON  -> el valor ingresado es la REFERENCIA DE CORRIENTE (mA)";
+    }
+}
+
 static float currentBuffer_S4[CURRENT_FILTER_SIZE] = {0};
 static uint8_t currentBufferIdx_S4 = 0;
 
@@ -1030,12 +1185,12 @@ void printSensorData() {
 
 
 
-bool parseStringToPoint(String str, int *curve, int *tiempo, float *value, aproximation_point_type_t *type) {
+bool parseStringToPoint(String str, int *curve, float *tiempo, float *value, aproximation_point_type_t *type) {
 
     int typeInt = 0;
 
 
-    if (sscanf(str.c_str(), "%d,%d,%f,%d", curve, tiempo, value, &typeInt) == 4) {
+    if (sscanf(str.c_str(), "%d,%f,%f,%d", curve, tiempo, value, &typeInt) == 4) {
         switch (typeInt) {
             case 0: *type = STEP; break;
             case 1: *type = LINEAR; break;
@@ -1060,7 +1215,7 @@ static bool nodeRequiresInput(int id) {
         case 8:  // Duty cycle
         case 9:  // Frecuencia
         case 10: // Max current reference
-        case 16: // Activar curva -> requiere ID
+        case 16: // Asociar curva a pin -> requiere ID,pin[,repeticiones]
         case 18: // Crear curva -> requiere pin
         case 19: // Modificar limites -> requiere CurveId,Imin,Imax,Vmin,Vmax,Pmin,Pmax
         case 20: // Agregar punto [curva,tiempo,valor]
@@ -1081,6 +1236,8 @@ static bool nodeRequiresInput(int id) {
         case 43: // Activar/desactivar calibración absoluta/relativa -> requiere pin,tipo(a/r)
         case 44: // Seleccionar sensores activos
         case 45: // Borrar identificación de un canal
+        case 46: // Carga virtual 5: activar/desactivar paralelo 2+3
+        case 47: // Reset de protecciones -> requiere sensor o -1
         return true;
         default:
             return false;
@@ -1124,6 +1281,7 @@ static void onEnterNode(MenuNode* n) {
                     );
                 }
             }
+            carga5ImprimirEstado();
         break;
         case 9:  // Frecuencia PWM
             for (char i = 0; i < 2; i++) {
@@ -1272,18 +1430,18 @@ static void onEnterNode(MenuNode* n) {
             }
         }break;
         case 43: {
-            writeSerialComln("Estado de calibraciones (I = corriente, V = tension). Referencia relativa: sensor 4");
+            writeSerialComln("Estado de calibraciones (I = corriente, V = tension). La relativa corrige al sensor 4");
             for (int i = 0; i < NUMBER_OF_SENSORS; i++) {
                 String li = String("Sensor ") + String(i) + String(" | I abs(a): ") +
                             (getAbsoluteCalibFlag(i) ? "ON" : "OFF");
                 String lv = String("         | V abs(va): ") +
                             (getAbsoluteTensionFlag(i) ? "ON" : "OFF");
                 if (i == NUMBER_OF_SENSORS - 1) {
-                    li += String(" | rel: REFERENCIA");
-                    lv += String(" | rel: REFERENCIA");
-                } else {
                     li += String(" | rel(r): ") + (getRelativeCalibFlag(i) ? "ON" : "OFF");
                     lv += String(" | rel(vr): ") + (getRelativeTensionFlag(i) ? "ON" : "OFF");
+                } else {
+                    li += String(" | rel: REFERENCIA");
+                    lv += String(" | rel: REFERENCIA");
                 }
                 writeSerialComln(li);
                 writeSerialComln(lv);
@@ -1297,6 +1455,12 @@ static void onEnterNode(MenuNode* n) {
                 writeSerialComln(String("Sensor ")+String(i)+String(":")+(getSensorState(i) ? "ACTIVADO" : "DESACTIVADO") );
             }
         }break;
+        case 46:
+            carga5ImprimirEstado();
+            break;
+        case 47:
+            proteccionImprimirEstado();
+            break;
         case 45: {
             writeSerialComln("Borrar identificacion de un canal");
             for(int i=0; i<NUMBER_OF_SENSORS;i++){
@@ -1323,12 +1487,19 @@ static void onEnterNode(MenuNode* n) {
             case 3:  writeSerialComln("Ingrese SSID y presione 'ENTER' para confirmar"); break;
             case 4:  writeSerialComln("Ingrese PASSWORD y presione 'ENTER'"); break;
             case 7:  writeSerialComln("Para activar/desactivar el modo SEND DATA ingrese y/n y presione 'ENTER'"); break;
-            case 8:  writeSerialComln("Ingrese la corriente de referencia <indice>,<corriente_mA>  (ej: 0,500) ,(-1 para apagar)y presione 'ENTER'"); break;
+            case 8:
+                writeSerialComln("Ingrese <indice>,<valor> (-1 para apagar) y presione 'ENTER'. Indice 5 = cargas 2+3 en paralelo");
+                writeSerialComln("El significado de <valor> depende del modo de control de cada carga:");
+                for (int i = 0; i < NUMBER_OF_ELECTRONIC_LOADS - 1; i++) {
+                    writeSerialComln(String("  ") + descripcionParametroManual(i));
+                }
+                writeSerialComln(String("  ") + descripcionParametroManual(CARGA_VIRTUAL_PARALELO));
+                break;
             case 9:  writeSerialComln("Ingrese frecuencia <0-78125> y presione 'ENTER'"); break;
-            case 16: writeSerialComln("ID de curva a habilitar/deshabilitar y pin asociado <ID,pin> luego presione 'ENTER'"); break;
+            case 16: writeSerialComln("Ingrese <ID,pin> o <ID,pin,repeticiones> (repeticiones 1-" + String(CURVE_REPETICIONES_MAX) + ", por defecto 1) y presione 'ENTER'"); break;
             case 18: writeSerialComln("Introduzca el id deseado de la curva y presione 'ENTER'"); break;
             case 19: writeSerialComln("Ingrese los limites en formato: CurveId,Imin,Imax,Vmin,Vmax,Pmin,Pmax y presione 'ENTER'"); break;
-            case 20: writeSerialComln("Formato: [curva,tiempo,valor,tipo] y presione 'ENTER'"); break;
+            case 20: writeSerialComln("Formato: [curva,tiempo,valor,tipo] (tiempo en segundos, admite decimales: 2.5) y presione 'ENTER'"); break;
             case 21: writeSerialComln("Presione el numero de curva para cambiar de modo CURVA / MANUAL y luego presione 'ENTER'"); break;
             case 22: writeSerialComln("ID de curva a GUARDAR y presione 'ENTER'"); break;
             case 23: writeSerialComln("Ingrese el ID de la curva a CARGAR y presione 'ENTER'");break;
@@ -1348,21 +1519,27 @@ case 40: writeSerialComln("ABSOLUTA: corrige un sensor contra el valor real medi
                           "  -1 = saltear el punto   -2 = abortar\r\n"
                           "Escriba y presione 'ENTER'"); break;
 
-case 41: writeSerialComln("RELATIVA: corrige un INA219 (0-3) contra el sensor 4 (ACS712+ADS1115), que es la referencia.\r\n"
+case 41: writeSerialComln("RELATIVA: corrige el sensor 4 (ACS712+ADS1115) contra un INA219 (0-3), que es la referencia.\r\n"
                           "  Corriente: <sensor>,<puntos>,<seg>     (ej: 1,6,10)  INA219 y sensor 4 en serie, sin DUT\r\n"
                           "  Tension:   v,<sensor>,<puntos>,<seg>   (ej: v,1,6,10)\r\n"
-                          "<sensor> es un INA219 (0-3). En tension escriba la tension nominal por punto\r\n"
+                          "<sensor> es el INA219 de referencia (0-3). Una tabla nueva reemplaza la anterior.\r\n"
+                          "En tension escriba la tension nominal por punto\r\n"
                           "  (solo informativa)  -1 = saltear el punto   -2 = abortar\r\n"
                           "Escriba y presione 'ENTER'"); break;
 
 case 43: writeSerialComln("Cada orden ALTERNA entre ACTIVADA y DESACTIVADA: <sensor>,<tipo>\r\n"
                           "  a  = absoluta  de corriente      va = absoluta  de tension\r\n"
                           "  r  = relativa  de corriente      vr = relativa  de tension\r\n"
-                          "r y vr solo para INA219 (0-3); pueden estar activas varias a la vez.\r\n"
-                          "La relativa lleva cada INA219 a la escala del sensor 4. Ej: 4,a  4,va  1,r  1,vr\r\n"
+                          "r y vr solo para el sensor 4 (los INA219 0-3 son la referencia).\r\n"
+                          "La relativa lleva el sensor 4 a la escala del INA219 usado al calibrar. Ej: 0,a  4,a  4,va  4,r  4,vr\r\n"
                           "Escriba y presione 'ENTER'"); break;
             case 44: writeSerialComln("Ingrese <sensor>,<0/1> para desactivar/activar el envio de datos del sensor");break;
             case 45: writeSerialComln("Ingrese <pin> para borrar la identificacion del canal y presione 'ENTER'"); break;
+            case 46: writeSerialComln("Ingrese 1 para ACTIVAR la carga 5 (2 y 3 en paralelo, solo corriente) o 0 para DESACTIVAR y presione 'ENTER'.\r\n"
+                                      "Al activar: se copian los PID de la 2 a la 3 y ambas arrancan apagadas. Al desactivar: ambas se apagan y la 3 recupera sus PID.\r\n"
+                                      "Con la carga 5 activa se ignoran todos los comandos a las cargas 2 y 3."); break;
+            case 47: writeSerialComln("Ingrese el sensor cuya proteccion desea resetear (0-4) o -1 para resetear todas y presione 'ENTER'.\r\n"
+                                      "Las cargas liberadas quedan apagadas (referencia -1). Si la condicion persiste, la proteccion vuelve a disparar."); break;
             default: break;
         }
     }
@@ -1408,6 +1585,8 @@ static void onUpdateNode(MenuNode* n) {
                     );
                 }
             }
+            moveCursor(2 + (NUMBER_OF_ELECTRONIC_LOADS - 1), 1);
+            carga5ImprimirEstado();
             moveCursor(10, 1);
             break;
         case 24: // Ver fecha
@@ -1520,7 +1699,7 @@ void abortarTransferenciaCurva(const char* motivo) {
 
 
 int parsearYAgregarPuntos(String puntos, int curveId, int maxPuntos) {
-    int tArr[MAX_PUNTOS_POR_CHUNK];
+    float tArr[MAX_PUNTOS_POR_CHUNK];   // segundos, admite decimales
     float vArr[MAX_PUNTOS_POR_CHUNK];
     aproximation_point_type_t typeArr[MAX_PUNTOS_POR_CHUNK];
     int count = 0;
@@ -1535,7 +1714,7 @@ int parsearYAgregarPuntos(String puntos, int curveId, int maxPuntos) {
         int a = pt.indexOf(','), b = pt.lastIndexOf(',');
         if (a < 0 || b < 0 || a == b) return -1; // formato invalido
 
-        int t    = pt.substring(0, a).toInt();
+        float t  = pt.substring(0, a).toFloat();
         float v  = pt.substring(a + 1, b).toFloat();
         int tipo = pt.substring(b + 1).toInt();
 
@@ -1703,4 +1882,3 @@ void refrescarMenuActual() {
 }
 
 
- 
